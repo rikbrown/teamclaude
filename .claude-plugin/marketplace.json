@@ -61,6 +61,13 @@
       "description": "Decides each Bash permission prompt, so no unattended session waits on one: allows an rm inside the worktree or a temp directory, denies the rest, and leaves the privacy check's prompts to the person.",
       "category": "workflow",
       "keywords": ["permissions", "bash", "rm", "unattended", "hook"]
+    },
+    {
+      "name": "agy",
+      "source": "./plugins/agy",
+      "description": "Gemini agent types that run Google's Antigravity CLI (agy) on your machine, with your own sign-in.",
+      "category": "workflow",
+      "keywords": ["gemini", "antigravity", "agy", "subagents", "mod"]
     }
   ]
 }

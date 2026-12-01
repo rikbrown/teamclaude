@@ -67,7 +67,7 @@ export function sanitizeContentBlocks(body, url, contentType, types) {
   if (!isPlainObject(payload) || !Array.isArray(payload.messages)) return body;
 
   try {
-    if (!dropFromMessages(payload, drop)) return body;
+    if (!dropContentBlocks(payload, (/** @type {any} */ block) => drop.has(block.type))) return body;
     return Buffer.from(JSON.stringify(payload), 'utf8');
   } catch {
     return body; // any surprise → forward the original untouched
@@ -75,18 +75,22 @@ export function sanitizeContentBlocks(body, url, contentType, types) {
 }
 
 /**
- * @param {any} payload
- * @param {Set<string>} drop
+ * Drop every `messages[].content[]` block `isDropped` picks, in place. Shared
+ * with the Gemini residue pass (gemini-residue-sanitize.js), which drops by a
+ * block's fields rather than by its type alone.
+ *
+ * @param {any} payload a parsed /v1/messages body
+ * @param {(block: Record<string, any>) => boolean} isDropped
  * @returns {boolean} whether anything was removed
  */
-function dropFromMessages(payload, drop) {
+export function dropContentBlocks(payload, isDropped) {
   let changed = false;
   payload.messages = payload.messages.filter((/** @type {any} */ message) => {
     if (!isPlainObject(message) || !Array.isArray(message.content)) return true;
     /** @type {any} */
     let orphanedBreakpoint;
     const kept = message.content.filter((/** @type {any} */ block) => {
-      if (!isPlainObject(block) || !drop.has(block.type)) return true;
+      if (!isPlainObject(block) || !isDropped(block)) return true;
       if (block.cache_control) orphanedBreakpoint = block.cache_control;
       return false;
     });

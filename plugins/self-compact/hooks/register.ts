@@ -1,6 +1,7 @@
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, Timer } from 'claude-code'
 
 const TOOL = 'compact'
+const COMPACT_TOOL = 'mcp__self-compact__compact'
 const PLUGIN = 'self-compact'
 
 // The reminder starts this many tokens below the engine's auto-compaction threshold, and repeats after each step.
@@ -9,6 +10,11 @@ const NUDGE_STEP_TOKENS = 15_000
 // When the engine does not give its threshold. With `CLAUDE_CODE_AUTO_COMPACT_WINDOW=300000` it compacts at about 267k.
 const FALLBACK_NUDGE_TOKENS = 220_000
 const FALLBACK_AUTO_COMPACT_TOKENS = 265_000
+
+// Queued prompts (task notifications, peer messages, typed prompts) start within about 20–270 ms of compaction end.
+// Waiting briefly before submitting our own wake-up lets any queued prompt take the resume as context, so nothing is
+// ever placed in the visible prompt queue during a busy loop.
+const IDLE_WAKE_DELAY_MS = 350
 
 // The summary is written at about 290 characters per second, so its length sets the time that a compaction takes.
 const SUMMARY_LIMIT_INSTRUCTION =
@@ -45,6 +51,12 @@ const resumeContext = (resume: string) =>
 const engineResumeContext = (resume: string) =>
   `${ENGINE_COMPACTED_NOTE} Your resume prompt follows. Do it after you deal with the message above:\n\n${resume}`
 
+const formatResumeContext = (resume: PendingResume) =>
+  resume.isEngineCompaction ? engineResumeContext(resume.text) : resumeContext(resume.text)
+
+const formatOwnResume = (resume: PendingResume) =>
+  resume.isEngineCompaction ? `${ENGINE_COMPACTED_NOTE}\n\n${resume.text}` : resume.text
+
 const contextNudge = (tokens: number, autoCompactTokens: number) =>
   `From the self-compact plugin: context is about ${Math.round(tokens / 1000)}k tokens. Auto-compaction runs at ` +
   `about ${Math.round(autoCompactTokens / 1000)}k. At the next quiet point, call the self-compact \`compact\` tool ` +
@@ -66,42 +78,80 @@ async function readContext($: EngineInterface): Promise<ContextReading> {
 const toastError = ($: EngineInterface, error: unknown) =>
   $.ui.toast(`self-compact: ${error instanceof Error ? error.message : String(error)}`)
 
-type Resume = { text: string; isCompacted: boolean; isDelivered: boolean; isEngineCompaction: boolean }
-
-// From the tool call until its `/compact` ends.
 type Queued = {
-  // The `/compact` arguments, which the compaction reads as its `instructions`.
   args: string
   resume: string | undefined
-  // Set when the turn ends and the plugin starts `/compact`.
-  isStarted: boolean
-  // Another compaction of the main conversation completed after the tool call.
+  // Another compaction of the main conversation completed between the tool call and turn end.
   isPreempted: boolean
 }
 
+type PendingResume = {
+  text: string
+  isEngineCompaction: boolean
+}
+
 type State = {
-  // A second tool call is refused while a compaction is queued.
+  // Set between the tool call and turn end. Mutually exclusive with `runningCompact`.
   queued: Queued | undefined
-  // The resumes whose own prompt has not started.
-  resumes: Resume[]
+  // Set while this plugin's own `$.session.compact` call is in flight.
+  runningCompact: Queued | undefined
+  // Armed once compaction finishes, until delivered as context or submitted after the settle window.
+  pendingResume: PendingResume | undefined
+  idleTimer: Timer | undefined
+  isTurnRunning: boolean
   // The context size at the last nudge, until the context drops below the nudge point or compacts.
   nudgedAtTokens: number | undefined
 }
 
-function queueResume($: EngineInterface, state: State, resume: Resume) {
-  state.resumes.push(resume)
-  // In Claude Code 2.1.326, a prompt from a timer that starts after a hook's first `await` does not reach this
-  // plugin's `prompt.submit` hook, which then cannot drop it. `$.prompt.submit` rejects inside a hook the session
-  // waits on; a timer callback runs outside it.
-  $.clock.after(0, () => {
-    $.prompt.submit({ text: resume.text }).catch((error: unknown) => toastError($, error))
+function cancelIdleWake(state: State) {
+  if (state.idleTimer === undefined) return
+  state.idleTimer.cancel()
+  state.idleTimer = undefined
+}
+
+function takePendingResume(state: State): PendingResume | undefined {
+  const resume = state.pendingResume
+  if (resume === undefined) return undefined
+  state.pendingResume = undefined
+  cancelIdleWake(state)
+  return resume
+}
+
+function scheduleIdleWake($: EngineInterface, state: State) {
+  cancelIdleWake(state)
+  const expected = state.pendingResume
+  if (expected === undefined || state.isTurnRunning || state.runningCompact !== undefined) return
+  state.idleTimer = $.clock.after(IDLE_WAKE_DELAY_MS, () => {
+    state.idleTimer = undefined
+    void submitPendingIfIdle($, state, expected)
   })
 }
 
+async function submitPendingIfIdle($: EngineInterface, state: State, expected: PendingResume) {
+  if (state.pendingResume !== expected || state.isTurnRunning || state.runningCompact !== undefined) return
+  const info = await $.session.info().catch(() => undefined)
+  if (state.pendingResume !== expected || state.isTurnRunning || state.runningCompact !== undefined) return
+  // `waiting` means a permission prompt or dialog waits on the person; `session.state` re-schedules once it clears.
+  // Do not gate on `status === 'idle'`: a running background agent reports `busy` even with no main turn running.
+  if (info?.state?.status === 'waiting') return
+  // Clear before calling `$.prompt.submit`: on Claude Code 2.1.333, a plugin prompt started when idle skips this
+  // plugin's own `prompt.submit` hook. `wait: false` starts a new turn when idle, or enters a turn that started in
+  // the last millisecond instead of lingering in the idle queue.
+  state.pendingResume = undefined
+  $.prompt
+    .submit({ text: formatOwnResume(expected), wait: false })
+    .catch((error: unknown) => toastError($, error))
+}
+
+function armResume($: EngineInterface, state: State, resume: PendingResume) {
+  state.pendingResume = resume
+  scheduleIdleWake($, state)
+}
+
 async function takeContextNudge($: EngineInterface, state: State) {
-  if (state.queued) return undefined
+  if (state.queued !== undefined || state.runningCompact !== undefined) return undefined
   const { tokens, autoCompactTokens } = await readContext($)
-  if (state.queued) return undefined
+  if (state.queued !== undefined || state.runningCompact !== undefined) return undefined
   const nudgeAt = autoCompactTokens === undefined ? FALLBACK_NUDGE_TOKENS : autoCompactTokens - NUDGE_MARGIN_TOKENS
   if (tokens === undefined || tokens < nudgeAt) {
     state.nudgedAtTokens = undefined
@@ -113,7 +163,14 @@ async function takeContextNudge($: EngineInterface, state: State) {
 }
 
 export const register: Register = on => {
-  const state: State = { queued: undefined, resumes: [], nudgedAtTokens: undefined }
+  const state: State = {
+    queued: undefined,
+    runningCompact: undefined,
+    pendingResume: undefined,
+    idleTimer: undefined,
+    isTurnRunning: false,
+    nudgedAtTokens: undefined,
+  }
 
   on('session.start', async ($, e, next) => {
     await $.tool.register({
@@ -131,96 +188,120 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // Claude Code 2.1.328 rejects `$.command.run` from a `tool.call` hook and its timers, because the command would wait
-  // on the turn that the hook holds. The command queues until the session is idle.
-  on('turn.complete', ($, e, next) => {
-    const queued = state.queued
-    if (e.agentId !== undefined || !queued || queued.isStarted) return next(e)
-    if (e.isAborted) {
-      state.queued = undefined
-      $.ui.toast('self-compact: the turn was stopped, so the compaction did not run.')
-      return next(e)
+  on('session.state', ($, e, next) => {
+    if (
+      e.status !== 'waiting' &&
+      state.pendingResume !== undefined &&
+      !state.isTurnRunning &&
+      state.runningCompact === undefined &&
+      state.idleTimer === undefined
+    ) {
+      scheduleIdleWake($, state)
     }
-    queued.isStarted = true
-    $.command
-      .run({ command: 'compact', args: queued.args })
-      .catch((error: unknown) => toastError($, error))
-      .finally(() => {
-        if (state.queued === queued) state.queued = undefined
-      })
     return next(e)
   })
 
-  // The engine can compact the main conversation between the tool call and the start of this plugin's `/compact`,
-  // for example at its auto-compaction threshold. This plugin's compaction then skips, so the summary is not
-  // summarised again.
+  on('turn.start', ($, e, next) => {
+    if (e.agentId === undefined) {
+      state.isTurnRunning = true
+      cancelIdleWake(state)
+    }
+    return next(e)
+  })
+
+  // Start `$.session.compact` synchronously on turn end so it runs before the session goes idle and dequeues any
+  // waiting prompt. If the engine already compacted between the tool call and turn end, skip compacting again and
+  // deliver the resume with a note.
+  on('turn.complete', ($, e, next) => {
+    if (e.agentId !== undefined) return next(e)
+    state.isTurnRunning = false
+    const queued = state.queued
+    if (queued !== undefined) {
+      state.queued = undefined
+      if (e.isAborted) {
+        $.ui.toast('self-compact: the turn was stopped, so the compaction did not run.')
+        return next(e)
+      }
+      if (queued.isPreempted) {
+        if (queued.resume !== undefined) {
+          armResume($, state, { text: queued.resume, isEngineCompaction: true })
+        }
+        return next(e)
+      }
+      state.runningCompact = queued
+      $.session
+        .compact({ instructions: queued.args })
+        .then(result => {
+          if (state.runningCompact === queued) state.runningCompact = undefined
+          if (result.messages !== undefined) {
+            state.nudgedAtTokens = undefined
+            if (queued.resume !== undefined) {
+              armResume($, state, { text: queued.resume, isEngineCompaction: false })
+            }
+          }
+        })
+        .catch((error: unknown) => {
+          if (state.runningCompact === queued) state.runningCompact = undefined
+          toastError($, error)
+        })
+      return next(e)
+    }
+    if (state.pendingResume !== undefined && state.idleTimer === undefined) {
+      scheduleIdleWake($, state)
+    }
+    return next(e)
+  })
+
   on('session.compact', async ($, e, next) => {
     const isMain = e.agentId === undefined && e.trigger !== 'precompute'
-    const queued = isMain ? state.queued : undefined
-    const isOwn = queued?.isStarted === true && e.instructions === queued.args
-    const text = isOwn ? queued.resume : undefined
-    if (queued && text !== undefined) queued.resume = undefined
-    if (isOwn && queued.isPreempted) {
-      if (text !== undefined) {
-        queueResume($, state, { text, isCompacted: true, isDelivered: false, isEngineCompaction: true })
-      }
-      return { skip: 'self-compact: the conversation was compacted after the compact tool call.' }
-    }
-    let resume: Resume | undefined
-    if (text !== undefined) {
-      resume = { text, isCompacted: false, isDelivered: false, isEngineCompaction: false }
-      queueResume($, state, resume)
-    }
     const result = await next(e)
     if (isMain && result.messages !== undefined) {
       state.nudgedAtTokens = undefined
-      if (resume) resume.isCompacted = true
-      if (queued && !isOwn) queued.isPreempted = true
+      // `state.queued` is cleared before `$.session.compact` starts, so any main compaction completing while
+      // `state.queued` is set came from outside this plugin (for example auto-compaction).
+      if (state.queued !== undefined) state.queued.isPreempted = true
     }
     return result
   })
 
-  // The engine starts this plugin's resume prompt only when no other prompt waits, and it raises `prompt.submit` when a
-  // prompt starts. So the first prompt to start after the compaction takes the resume, and the resume prompt is dropped
-  // if it starts later.
+  // Any non-command prompt that starts after compaction takes the pending resume as context — including `isMeta`
+  // prompts such as cross-session peer messages and scheduled triggers — so the plugin never needs to submit a
+  // separate wake-up prompt during a busy loop.
   on('prompt.submit', async ($, e, next) => {
     if (e.command) return next(e)
     const isOwn = e.origin.kind === 'plugin' && e.origin.name === PLUGIN
-    const own = isOwn ? state.resumes.find(resume => resume.text === e.text) : undefined
-    if (own) {
-      state.resumes.splice(state.resumes.indexOf(own), 1)
-      if (!own.isCompacted) return { drop: 'self-compact: the compaction did not run.' }
-      if (own.isDelivered) return { drop: 'self-compact: an earlier prompt took the resume.' }
-      own.isDelivered = true
-      return own.isEngineCompaction ? next({ ...e, context: [...(e.context ?? []), ENGINE_COMPACTED_NOTE] }) : next(e)
-    }
     const context: string[] = []
-    // A meta prompt that starts a turn takes no context.
-    const due = e.isMeta ? undefined : state.resumes.find(resume => resume.isCompacted && !resume.isDelivered)
-    if (due) {
-      due.isDelivered = true
-      context.push(due.isEngineCompaction ? engineResumeContext(due.text) : resumeContext(due.text))
+    if (!isOwn) {
+      const due = takePendingResume(state)
+      if (due !== undefined) context.push(formatResumeContext(due))
     }
     const nudge = await takeContextNudge($, state)
     if (nudge !== undefined) context.push(nudge)
     return context.length === 0 ? next(e) : next({ ...e, context: [...(e.context ?? []), ...context] })
   })
 
-  // Each tool result of a long turn reaches the model, so the nudge does not wait for the next prompt.
+  // Each tool result of a long turn reaches the model, so the nudge does not wait for the next prompt. If a main
+  // turn somehow started without firing `prompt.submit`, the first tool result also delivers any pending resume.
   on('tool.call', async ($, e, next) => {
     const result = await next(e)
-    if (e.agentId !== undefined || result.deny !== undefined) return result
+    if (e.agentId !== undefined || result.deny !== undefined || e.tool === COMPACT_TOOL) return result
+    const context: string[] = []
+    const due = takePendingResume(state)
+    if (due !== undefined) context.push(formatResumeContext(due))
     const nudge = await takeContextNudge($, state)
-    return nudge === undefined ? result : { ...result, context: [...(result.context ?? []), nudge] }
+    if (nudge !== undefined) context.push(nudge)
+    return context.length === 0 ? result : { ...result, context: [...(result.context ?? []), ...context] }
   })
 
-  on('tool.call', { tool: 'mcp__self-compact__compact' }, ($, e) => {
+  on('tool.call', { tool: COMPACT_TOOL }, ($, e) => {
     if (e.agentId !== undefined) return { deny: 'Only the main conversation can compact itself.' }
-    if (state.queued) return { deny: 'A compaction is already queued for the end of this turn.' }
+    if (state.queued !== undefined || state.runningCompact !== undefined) {
+      return { deny: 'A compaction is already queued for the end of this turn.' }
+    }
 
     const instructions = optionalText(e.instructions)
     const resume = optionalText(e.resume)
-    state.queued = { args: compactArgs(instructions), resume, isStarted: false, isPreempted: false }
+    state.queued = { args: compactArgs(instructions), resume, isPreempted: false }
 
     return {
       result:

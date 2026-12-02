@@ -56,7 +56,7 @@ const stopTurn = ($: Parameters<typeof endTurn>[0]) =>
   $.turn.complete({ answer: '', durationMs: 0, isAborted: true, turnId: 't1', reason: 'aborted' } as never)
 
 const flushMicrotasks = async () => {
-  for (let i = 0; i < 6; i++) await Promise.resolve()
+  for (let i = 0; i < 50; i++) await Promise.resolve()
 }
 
 const SUMMARY_LIMIT =
@@ -434,6 +434,171 @@ test("the plugin's own compaction runs once, and is not counted as another one",
 
   expect(compactions.map(c => c.trigger)).toEqual(['plugin'])
   expect(submitted).toEqual([{ text: 'Continue with step 3.', origin: 'plugin', wait: false, context: undefined }])
+})
+
+// Stands for the engine's prompt queue: the own compaction waits for `releaseCompact`, so a turn can start first, and
+// then it rejects; `/compact` waits in `commands` until the test runs it.
+const engineQueue = (on: never) => {
+  const engine = {
+    isTurnRunning: false,
+    compactions: [] as { trigger: string; instructions: string | undefined }[],
+    commands: [] as { args: string; done: (result: object) => void; fail: (error: Error) => void }[],
+    releaseCompact: () => {},
+  }
+  const hook = on as (event: string, hook: (_: unknown, e: never) => unknown) => void
+  hook('turn.start', (_, e: { turnId: string }) => {
+    engine.isTurnRunning = true
+    return { turnId: e.turnId }
+  })
+  hook('turn.complete', (_, e: { answer: string }) => {
+    engine.isTurnRunning = false
+    return { text: e.answer }
+  })
+  hook('session.compact', async (_, e: { trigger?: string; instructions?: string }) => {
+    const trigger = e.trigger ?? 'plugin'
+    if (trigger === 'plugin') await new Promise<void>(resolve => (engine.releaseCompact = resolve))
+    if (engine.isTurnRunning) throw new Error('$.session.compact: a turn is running')
+    engine.compactions.push({ trigger, instructions: e.instructions })
+    return { messages: summary }
+  })
+  hook(
+    'command.run',
+    (_, e: { args: string }) =>
+      new Promise((done, fail) => engine.commands.push({ args: e.args, done, fail })),
+  )
+  return engine
+}
+
+test('a turn that starts before the own compaction queues /compact behind it, and the resume follows once', async ($, on) => {
+  const engine = engineQueue(on as never)
+  const clock = mock.clock(on)
+  const submitted = recordPrompts(on as never)
+
+  await $.tool.call({ tool: TOOL, instructions: 'keep the plan', resume: 'Continue with step 3.' })
+  await endTurn($)
+  await startTurn($)
+  engine.releaseCompact()
+  await flushMicrotasks()
+  expect(engine.compactions).toEqual([])
+  expect(engine.commands.map(c => c.args)).toEqual([`keep the plan\n\n${SUMMARY_LIMIT}`])
+
+  await clock.advance(IDLE_WAKE_DELAY_MS * 2)
+  await flushMicrotasks()
+  expect(submitted).toEqual([])
+  expect((await $.tool.call({ tool: TOOL })).deny).toMatch(/already queued/)
+
+  await endTurn($)
+  const [command] = engine.commands
+  await compactNow($, command?.args)
+  await clock.advance(IDLE_WAKE_DELAY_MS)
+  await flushMicrotasks()
+  expect(engine.compactions).toEqual([{ trigger: 'manual', instructions: `keep the plan\n\n${SUMMARY_LIMIT}` }])
+  expect(submitted).toEqual([{ text: 'Continue with step 3.', origin: 'plugin', wait: false, context: undefined }])
+
+  command?.done({})
+  await flushMicrotasks()
+  await clock.advance(IDLE_WAKE_DELAY_MS * 2)
+  await flushMicrotasks()
+  expect(submitted).toHaveLength(1)
+  expect((await $.tool.call({ tool: TOOL })).deny).toBeUndefined()
+})
+
+test('a waiting prompt that starts after the queued /compact takes the resume as context', async ($, on) => {
+  const engine = engineQueue(on as never)
+  const clock = mock.clock(on)
+  const submitted = recordPrompts(on as never)
+
+  await $.tool.call({ tool: TOOL, resume: 'Continue with step 3.' })
+  await endTurn($)
+  await startTurn($)
+  engine.releaseCompact()
+  await flushMicrotasks()
+  await endTurn($)
+
+  const [command] = engine.commands
+  await compactNow($, command?.args)
+  await notify($, 'Monitor event: PR checks passed.')
+  command?.done({})
+  await clock.advance(IDLE_WAKE_DELAY_MS * 2)
+  await flushMicrotasks()
+
+  expect(submitted).toHaveLength(1)
+  expect(submitted[0]?.text).toBe('Monitor event: PR checks passed.')
+  expect(submitted[0]?.context?.at(-1)).toMatch(RESUME_CONTEXT)
+})
+
+test('an engine compaction in the turn that started first skips the queued /compact and delivers the note', async ($, on) => {
+  const engine = engineQueue(on as never)
+  const clock = mock.clock(on)
+  const submitted = recordPrompts(on as never)
+
+  await $.tool.call({ tool: TOOL, resume: 'Continue with step 3.' })
+  await endTurn($)
+  await startTurn($)
+  engine.releaseCompact()
+  await flushMicrotasks()
+  engine.isTurnRunning = false
+  await engineCompact($)
+  engine.isTurnRunning = true
+  await endTurn($)
+
+  const [command] = engine.commands
+  const skipped = await compactNow($, command?.args)
+  command?.done({})
+  await clock.advance(IDLE_WAKE_DELAY_MS)
+  await flushMicrotasks()
+
+  expect(skipped).toEqual({ skip: expect.any(String) })
+  expect(engine.compactions.map(c => c.trigger)).toEqual(['auto'])
+  expect(submitted).toHaveLength(1)
+  expect(submitted[0]?.text).toMatch(ENGINE_NOTE)
+  expect(submitted[0]?.text).toMatch(/\n\nContinue with step 3\.$/)
+})
+
+test('a failed /compact is not tried again, and the tool takes a new call', async ($, on) => {
+  const engine = engineQueue(on as never)
+  const clock = mock.clock(on)
+  const submitted = recordPrompts(on as never)
+
+  await $.tool.call({ tool: TOOL, resume: 'Continue with step 3.' })
+  await endTurn($)
+  await startTurn($)
+  engine.releaseCompact()
+  await flushMicrotasks()
+  await endTurn($)
+  engine.commands[0]?.fail(new Error('compact failed'))
+  await flushMicrotasks()
+  await clock.advance(IDLE_WAKE_DELAY_MS * 2)
+  await flushMicrotasks()
+
+  expect(engine.commands).toHaveLength(1)
+  expect(engine.compactions).toEqual([])
+  expect(submitted).toEqual([])
+  expect((await $.tool.call({ tool: TOOL })).deny).toBeUndefined()
+})
+
+test('a rejected compaction with no turn started first is not tried again', async ($, on) => {
+  answerTurns(on as never)
+  const clock = mock.clock(on)
+  const submitted = recordPrompts(on as never)
+  const commands: string[] = []
+  on('session.compact', () => {
+    throw new Error('compact failed')
+  })
+  on('command.run', (_, e) => {
+    commands.push(e.args)
+    return {}
+  })
+
+  await $.tool.call({ tool: TOOL, resume: 'Continue with step 3.' })
+  await endTurn($)
+  await flushMicrotasks()
+  await clock.advance(IDLE_WAKE_DELAY_MS * 2)
+  await flushMicrotasks()
+
+  expect(commands).toEqual([])
+  expect(submitted).toEqual([])
+  expect((await $.tool.call({ tool: TOOL })).deny).toBeUndefined()
 })
 
 const NUDGE = /^From the self-compact plugin: context is about \d+k tokens\. Auto-compaction runs at about \d+k\. .*`compact` tool/

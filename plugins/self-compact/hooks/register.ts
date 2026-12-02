@@ -81,8 +81,10 @@ const toastError = ($: EngineInterface, error: unknown) =>
 type Queued = {
   args: string
   resume: string | undefined
-  // Another compaction of the main conversation completed between the tool call and turn end.
+  // Another compaction of the main conversation completed before this one started.
   isPreempted: boolean
+  isOvertaken: boolean
+  isViaCommand: boolean
 }
 
 type PendingResume = {
@@ -93,9 +95,9 @@ type PendingResume = {
 type State = {
   // Set between the tool call and turn end. Mutually exclusive with `runningCompact`.
   queued: Queued | undefined
-  // Set while this plugin's own `$.session.compact` call is in flight.
+  // Set while this plugin's own compaction is in flight, until the compaction itself ends.
   runningCompact: Queued | undefined
-  // Armed once compaction finishes, until delivered as context or submitted after the settle window.
+  // Armed once compaction ends, until delivered as context or submitted after the settle window.
   pendingResume: PendingResume | undefined
   idleTimer: Timer | undefined
   isTurnRunning: boolean
@@ -162,6 +164,44 @@ async function takeContextNudge($: EngineInterface, state: State) {
   return contextNudge(tokens, autoCompactTokens ?? FALLBACK_AUTO_COMPACT_TOKENS)
 }
 
+const ENGINE_PREEMPTED_SKIP = 'self-compact: the conversation was compacted after the compact tool call.'
+
+function finishOwnCompact($: EngineInterface, state: State, own: Queued, isEngineCompaction: boolean) {
+  state.runningCompact = undefined
+  state.nudgedAtTokens = undefined
+  if (own.resume !== undefined) armResume($, state, { text: own.resume, isEngineCompaction })
+}
+
+// Claude Code 2.1.334, 2026-12-02: a prompt waiting at turn end can start first, and `$.session.compact` then rejects.
+function startCompact($: EngineInterface, state: State, queued: Queued) {
+  state.runningCompact = queued
+  $.session
+    .compact({ instructions: queued.args })
+    .then(result => {
+      if (state.runningCompact !== queued) return
+      if (result.messages === undefined) state.runningCompact = undefined
+      else finishOwnCompact($, state, queued, false)
+    })
+    .catch((error: unknown) => {
+      if (state.runningCompact === queued && queued.isOvertaken) {
+        queueCompactCommand($, state, queued)
+        return
+      }
+      if (state.runningCompact === queued) state.runningCompact = undefined
+      toastError($, error)
+    })
+}
+
+function queueCompactCommand($: EngineInterface, state: State, queued: Queued) {
+  queued.isViaCommand = true
+  $.command
+    .run({ command: 'compact', args: queued.args })
+    .catch((error: unknown) => toastError($, error))
+    .finally(() => {
+      if (state.runningCompact === queued) state.runningCompact = undefined
+    })
+}
+
 export const register: Register = on => {
   const state: State = {
     queued: undefined,
@@ -205,13 +245,14 @@ export const register: Register = on => {
     if (e.agentId === undefined) {
       state.isTurnRunning = true
       cancelIdleWake(state)
+      if (state.runningCompact !== undefined) state.runningCompact.isOvertaken = true
     }
     return next(e)
   })
 
   // Start `$.session.compact` synchronously on turn end so it runs before the session goes idle and dequeues any
-  // waiting prompt. If the engine already compacted between the tool call and turn end, skip compacting again and
-  // deliver the resume with a note.
+  // waiting prompt. If a waiting prompt starts first, `/compact` queues behind it. If the engine already compacted
+  // between the tool call and turn end, skip compacting again and deliver the resume with a note.
   on('turn.complete', ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
     state.isTurnRunning = false
@@ -228,22 +269,7 @@ export const register: Register = on => {
         }
         return next(e)
       }
-      state.runningCompact = queued
-      $.session
-        .compact({ instructions: queued.args })
-        .then(result => {
-          if (state.runningCompact === queued) state.runningCompact = undefined
-          if (result.messages !== undefined) {
-            state.nudgedAtTokens = undefined
-            if (queued.resume !== undefined) {
-              armResume($, state, { text: queued.resume, isEngineCompaction: false })
-            }
-          }
-        })
-        .catch((error: unknown) => {
-          if (state.runningCompact === queued) state.runningCompact = undefined
-          toastError($, error)
-        })
+      startCompact($, state, queued)
       return next(e)
     }
     if (state.pendingResume !== undefined && state.idleTimer === undefined) {
@@ -252,15 +278,27 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // Claude Code 2.1.334, 2026-12-02: `next` resolves only after the `SessionStart:compact` hooks end.
   on('session.compact', async ($, e, next) => {
-    const isMain = e.agentId === undefined && e.trigger !== 'precompute'
-    const result = await next(e)
-    if (isMain && result.messages !== undefined) {
-      state.nudgedAtTokens = undefined
-      // `state.queued` is cleared before `$.session.compact` starts, so any main compaction completing while
-      // `state.queued` is set came from outside this plugin (for example auto-compaction).
-      if (state.queued !== undefined) state.queued.isPreempted = true
+    if (e.agentId !== undefined || e.trigger === 'precompute') return next(e)
+    const running = state.runningCompact
+    const own =
+      running !== undefined && (running.isViaCommand ? e.instructions === running.args : e.trigger === 'plugin')
+        ? running
+        : undefined
+    if (own?.isPreempted === true) {
+      finishOwnCompact($, state, own, true)
+      return { skip: ENGINE_PREEMPTED_SKIP }
     }
+    const result = await next(e)
+    if (result.messages === undefined) return result
+    state.nudgedAtTokens = undefined
+    if (own !== undefined) {
+      if (state.runningCompact === own) finishOwnCompact($, state, own, false)
+      return result
+    }
+    if (state.queued !== undefined) state.queued.isPreempted = true
+    if (state.runningCompact !== undefined) state.runningCompact.isPreempted = true
     return result
   })
 
@@ -301,7 +339,13 @@ export const register: Register = on => {
 
     const instructions = optionalText(e.instructions)
     const resume = optionalText(e.resume)
-    state.queued = { args: compactArgs(instructions), resume, isPreempted: false }
+    state.queued = {
+      args: compactArgs(instructions),
+      resume,
+      isPreempted: false,
+      isOvertaken: false,
+      isViaCommand: false,
+    }
 
     return {
       result:

@@ -7,7 +7,7 @@ When the main conversation comes within 45,000 tokens of the engine's auto-compa
 to compact itself at the next quiet point, before auto-compaction starts in the middle of a task.
 
 It is a Claude Code **mod**: a plugin of function hooks. Mods are an early-access feature, so a Claude
-Code update can change the API under it. Tested on Claude Code 2.1.333.
+Code update can change the API under it. Tested on Claude Code 2.1.334.
 
 ## Install
 
@@ -45,10 +45,15 @@ and tells Claude to end its turn at once. When the main conversation's turn ends
 synchronously before the session goes idle, so the compaction starts ahead of any prompt waiting in the queue. If you
 stop the turn, the compaction does not run.
 
+A prompt that waits at turn end can still start first. Then `$.session.compact` fails because a turn runs, and the mod
+runs `/compact` with the same instructions. The engine runs that command when the turn ends. The mod tries it once.
+
 ### Resume delivery
 
-The mod does not place a resume prompt in the queue while the compaction runs. Once the compaction finishes, the mod
-waits briefly (350 ms) for any queued prompt to start:
+The mod does not place a resume prompt in the queue while the compaction runs. The engine starts no prompt, typed or
+submitted, until the `SessionStart` hooks with the `compact` matcher end, and the mod's `session.compact` hook gets the
+result only then. So slow hooks of that kind delay the resume. Once the compaction finishes, the mod waits briefly
+(350 ms) for any queued prompt to start:
 
 - If another prompt starts first — a task notification, a cross-session peer message, a scheduled trigger, or a prompt
   you typed — the mod attaches the resume to that prompt as hidden context and never submits a separate plugin prompt.
@@ -63,6 +68,9 @@ The engine can compact the main conversation after the tool call and before the 
 passes its auto-compaction point. When the turn ends, the mod does not start a second compaction: it would only
 summarise the new summary again, which takes minutes. The resume still delivers once, with a note that the engine
 compacted first and that the `instructions` were not applied.
+
+The same applies when the engine compacts in a turn that started before the mod's `/compact`: the mod skips that
+`/compact`.
 
 A precompute, a subagent's compaction and a compaction that a hook skipped do not count as an engine compaction.
 
@@ -89,4 +97,5 @@ line after a tool result or a prompt of the main conversation:
 
 - Only the main conversation can use it. A subagent's call is refused.
 - One compaction at a time: a second call before the first compaction ends is refused.
-- If the compaction fails or a hook skips it, no resume prompt is sent. A failure also shows a toast.
+- If the compaction fails or a hook skips it, no resume prompt is sent. A failure also shows a toast. A `/compact`
+  that the mod ran after a failure is not run again.

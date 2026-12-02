@@ -6,9 +6,8 @@ plus the routing policy that goes with them. Install it and a session can say "d
 time.
 
 The models it names are the ones a TeamClaude fleet serves — `claude-fable-5-2[1m]`, `claude-opus-5-5[1m]`, `claude-sonnet-5-5[1m]` and `claude-haiku-5-5[1m]` for Claude,
-`gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-luna` and `gpt-6.1-terra` through the [Codex sidecar](openai.md), and, on trial,
-`gemini-4-neon-medium`, `gemini-4-neon-high` and `gemini-4-neon-xhigh` through a `gemini-*` route. On a plain Claude Code install, with no fleet
-behind it, the GPT and Gemini agents resolve to model ids nothing can answer.
+`gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-luna` and `gpt-6.1-terra` through the [Codex sidecar](openai.md). On a plain Claude Code
+install, with no fleet behind it, the GPT agents resolve to model ids nothing can answer.
 
 ## Why an agent definition and not the `model` parameter
 
@@ -74,17 +73,12 @@ Each description names its role. The roster includes these model and effort pair
 | `gpt-6-luna` | `gpt-6-luna-medium` |
 | `gpt-6.2-sol` | `gpt-6.2-sol-xhigh` |
 | `gpt-6.1-terra` | `gpt-6.1-terra-medium` |
-| `gemini-4-neon-medium`, `gemini-4-neon-high`, `gemini-4-neon-xhigh` | `gemini-4-neon-medium`, `gemini-4-neon-high`, `gemini-4-neon-xhigh` |
 
 Use an agent outside the routing table only when the user or a local override names it. The `byName` flag adds
 this restriction to its description before the role text.
 
-Each prompt tells the agent if it can launch subagents. GPT and Gemini prompts also tell the agent how to
-contact the coordinator, report a problem in the brief, and stay within the brief. Gemini prompts also require
-sources for claims about providers, the behaviour of a library, counts, and measurements. Gemini agents label other claims as assumptions
-under `Not verified` and cite files by path from the repository root at the commit of the brief. A mock or an example of a recorded
-case uses the recorded names and values, or placeholders. A recommendation that differs from a ruling in the brief names
-that ruling and gives the evidence against it.
+Each prompt tells the agent if it can launch subagents. GPT prompts also tell the agent how to
+contact the coordinator, report a problem in the brief, and stay within the brief.
 Sol prompts tell the agent to follow the brief where it differs from a harness default, such as a commit trailer. They
 also tell it to ask the user no question and to report a block to the coordinator. A Sol brief names no report file:
 Sol does not write one, so the coordinator saves Sol's final message.
@@ -92,15 +86,6 @@ Sol does not write one, so the coordinator saves Sol's final message.
 Every `gpt-*` name has to exist in your fleet's [`customModels`](configuration.md) and be served by
 a sidecar that knows it, or the dispatch reaches a model id nothing answers. See
 [OpenAI models](openai.md) for the sidecar setup; the ids there and the ids here are the same list.
-
-The `gemini-*` agents need a route that sends `gemini-*` to a translating proxy for a Google AI
-subscription. The trial uses [antigravity-claude-proxy](https://github.com/badrisnarayanan/antigravity-claude-proxy)
-as a backend account (`upstream` set to the proxy, `accessToken` set to the proxy's `API_KEY`). That proxy
-holds the Google sign-in and picks the account itself, so TeamClaude does not see the Google quota yet.
-
-A Gemini model takes its effort only from its model id, so each `gemini-*` agent pins the full id, such as
-`gemini-4-neon-high`. The `effort` of the agent file and the `--effort` flag of a child session do not change it.
-The routing policy states this rule for a child session.
 
 ## The routing policy
 

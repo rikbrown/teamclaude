@@ -5,8 +5,7 @@ parameter is an alias enum with no effort control, so dispatching a model direct
 whatever effort the parent session happens to run at. Only an agent definition can pin the pair.
 
 The agents name models a [TeamClaude](../../README.md) fleet serves. GPT agents use a
-[Codex sidecar](../../docs/openai.md). Gemini agents use a separate route. A plain Claude Code install cannot serve
-those GPT or Gemini model IDs.
+[Codex sidecar](../../docs/openai.md). A plain Claude Code install cannot serve those GPT model IDs.
 
 Full write-up, install and team pre-seeding: [docs/agents.md](../../docs/agents.md).
 

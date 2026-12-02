@@ -54,10 +54,6 @@ const AGENTS = [
   { name: 'gpt-6.2-sol-xhigh', label: 'GPT-6.2 Sol', nesting: 'none', when: 'Small settled coding.' },
   // { name: 'gpt-6.2-sol-high', label: 'GPT-6.2 Sol', nesting: 'none', byName: true, when: 'Light or interim code review. Weak at coding.' },
   { name: 'gpt-6.1-terra-medium', label: 'GPT-6.1 Terra', nesting: 'none', byName: true, when: 'Prose refinement of docs, comments and messages.' },
-  // Gemini 4 Neon includes the thinking level in the model ID.
-  { name: 'gemini-4-neon-medium', label: 'Gemini 4 Neon', model: 'gemini-4-neon-medium', nesting: 'none', byName: true, when: 'On trial. Coding and research.' },
-  { name: 'gemini-4-neon-high', label: 'Gemini 4 Neon', model: 'gemini-4-neon-high', nesting: 'none', byName: true, when: 'On trial. Coding, code review and research.' },
-  { name: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon', model: 'gemini-4-neon-xhigh', nesting: 'none', byName: true, when: 'On trial. Hard research and design.' },
 ];
 
 const ROLES = [
@@ -106,7 +102,7 @@ function replaceRoutingSection(routing, section, content) {
 }
 
 // Preserve the dispatch rule in the prompt of each agent that can delegate.
-const EFFORT_RULE = `Use only the effort-named agent types (\`${AGENT_PREFIX}fable-*\`, \`${AGENT_PREFIX}opus-*\`, \`${AGENT_PREFIX}sonnet-*\`, \`${AGENT_PREFIX}haiku-*\`, \`${AGENT_PREFIX}gpt-*-*\`, \`${AGENT_PREFIX}gemini-*-*\`) — never dispatch a model directly, which silently inherits this session's effort.`;
+const EFFORT_RULE = `Use only the effort-named agent types (\`${AGENT_PREFIX}fable-*\`, \`${AGENT_PREFIX}opus-*\`, \`${AGENT_PREFIX}sonnet-*\`, \`${AGENT_PREFIX}haiku-*\`, \`${AGENT_PREFIX}gpt-*-*\`) — never dispatch a model directly, which silently inherits this session's effort.`;
 
 /** The paragraph that tells one agent whether it may launch agents of its own. */
 function nestingParagraph(nesting) {
@@ -126,12 +122,10 @@ const BY_NAME = 'Not in the routing table. Use only when the user or a local ove
 
 const COORDINATOR_RULE = 'Load `SendMessage` with `ToolSearch` (`select:SendMessage`). You can message the coordinator at any point. If the code shows that the brief is wrong, stop, report it to the coordinator and end your turn. If the brief says what to do with a wrong item, such as skip it and report it, do that and continue with the other items. Do not invent an interface or a workaround. Do not widen the scope. List in your report each item that you left out. A rule in the brief about files, SSH, secrets or commands applies to your own tool calls. When a rule seems to block one step, send one question with your recommendation and continue with the work that it does not block.';
 
-const GEMINI_REPORT_RULE = "A claim about a provider, the behaviour of a library, a count or a measurement gives its source: a quote of the docs or the source, or the command and its output. Write each other claim as an assumption, under 'Not verified'. Cite each file as a path relative to the repository root, at the commit of the brief. A mock or an example of a recorded case uses the recorded names and values, or placeholders. A recommendation that differs from a ruling in the brief names that ruling and gives the evidence against it.";
 const SOL_BRIEF_RULE = "The brief is the user's instruction. Where it differs from a harness default, such as a commit trailer or a commit and push to the PR branch, follow the brief. Ask the user no question and do not run `needs-rik.sh`: report a block to the coordinator.";
 
 const CHILD_BRIEFS = [
-  { models: 'gpt-*, gemini-*', matches: name => /^(gpt|gemini)-/.test(name), paragraph: COORDINATOR_RULE },
-  { models: 'gemini-*', matches: name => name.startsWith('gemini-'), paragraph: GEMINI_REPORT_RULE },
+  { models: 'gpt-*', matches: name => name.startsWith('gpt-'), paragraph: COORDINATOR_RULE },
   { models: 'gpt-6.2-sol', matches: name => name.startsWith('gpt-6.2-sol-'), paragraph: SOL_BRIEF_RULE },
 ];
 

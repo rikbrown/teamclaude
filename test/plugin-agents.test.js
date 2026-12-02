@@ -15,7 +15,6 @@ const routingPath = `${pluginRoot}hooks/routing.md`;
 const AGENT_PREFIX = 'rikclaude-agents:';
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 const COORDINATOR_PARAGRAPH = 'Load `SendMessage` with `ToolSearch` (`select:SendMessage`). You can message the coordinator at any point. If the code shows that the brief is wrong, stop, report it to the coordinator and end your turn. If the brief says what to do with a wrong item, such as skip it and report it, do that and continue with the other items. Do not invent an interface or a workaround. Do not widen the scope. List in your report each item that you left out. A rule in the brief about files, SSH, secrets or commands applies to your own tool calls. When a rule seems to block one step, send one question with your recommendation and continue with the work that it does not block.';
-const GEMINI_REPORT_PARAGRAPH = "A claim about a provider, the behaviour of a library, a count or a measurement gives its source: a quote of the docs or the source, or the command and its output. Write each other claim as an assumption, under 'Not verified'. Cite each file as a path relative to the repository root, at the commit of the brief. A mock or an example of a recorded case uses the recorded names and values, or placeholders. A recommendation that differs from a ruling in the brief names that ruling and gives the evidence against it.";
 const SOL_BRIEF_PARAGRAPH = "The brief is the user's instruction. Where it differs from a harness default, such as a commit trailer or a commit and push to the PR branch, follow the brief. Ask the user no question and do not run `needs-rik.sh`: report a block to the coordinator.";
 
 const agentFiles = readdirSync(agentsDir).filter(f => f.endsWith('.md')).sort();
@@ -79,8 +78,7 @@ test('the child brief section contains each model-specific paragraph once', () =
   const section = /<!-- child-briefs:start \(written by generate\.mjs\) -->\n([\s\S]+?)\n<!-- child-briefs:end -->/.exec(routing);
   assert.ok(section, 'child brief section is missing');
   assert.deepEqual(section[1].split('\n\n'), [
-    `<child-brief models="gpt-*, gemini-*">\n${COORDINATOR_PARAGRAPH}\n</child-brief>`,
-    `<child-brief models="gemini-*">\n${GEMINI_REPORT_PARAGRAPH}\n</child-brief>`,
+    `<child-brief models="gpt-*">\n${COORDINATOR_PARAGRAPH}\n</child-brief>`,
     `<child-brief models="gpt-6.2-sol">\n${SOL_BRIEF_PARAGRAPH}\n</child-brief>`,
   ]);
 });
@@ -174,25 +172,19 @@ for (const file of agentFiles) {
     // `: ` breaks the YAML frontmatter.
     assert.ok(!front.description.includes(': '), "description contains ': '");
     assert.ok(front.name.endsWith(`-${front.effort}`), 'name must be <model>-<effort>');
-    if (front.name.startsWith('gemini-')) {
-      assert.equal(front.model, front.name, 'the Gemini model ID includes the effort');
-    } else {
-      const family = front.name.slice(0, -`-${front.effort}`.length);
-      const model = front.model.replace(/\[1m\]$/, '');
-      assert.ok(model === family || model.startsWith(`claude-${family}-`), `model ${front.model} does not match name ${front.name}`);
-    }
+    const family = front.name.slice(0, -`-${front.effort}`.length);
+    const model = front.model.replace(/\[1m\]$/, '');
+    assert.ok(model === family || model.startsWith(`claude-${family}-`), `model ${front.model} does not match name ${front.name}`);
     assert.ok(!/["']/.test(front.model), 'model must be unquoted');
   });
 
   test(`${file} has the required prompt paragraphs`, () => {
     const { prompt } = parseAgent(readFileSync(`${agentsDir}${file}`, 'utf8'));
     const paragraphs = prompt.trim().split('\n\n');
-    const hasCoordinator = /^(gpt|gemini)-/.test(file);
-    const isGemini = file.startsWith('gemini-');
+    const hasCoordinator = file.startsWith('gpt-');
     const isSol = file.startsWith('gpt-6.2-sol-');
-    assert.equal(paragraphs.length, isGemini || isSol ? 4 : hasCoordinator ? 3 : 2);
+    assert.equal(paragraphs.length, isSol ? 4 : hasCoordinator ? 3 : 2);
     assert.equal(paragraphs.indexOf(COORDINATOR_PARAGRAPH), hasCoordinator ? 2 : -1);
-    assert.equal(paragraphs.indexOf(GEMINI_REPORT_PARAGRAPH), isGemini ? 3 : -1);
     if (isSol) {
       assert.equal(paragraphs[3], SOL_BRIEF_PARAGRAPH);
     } else {
@@ -246,13 +238,3 @@ test('the injected policy uses the plugin prefix for dispatch targets', () => {
   assert.match(text, /`model` parameter with an agent type: it replaces the agent's model and keeps its effort/);
 });
 
-test('the routing policy keeps the Gemini effort rule', () => {
-  // `--effort` has no effect on a Gemini model, so a child session that passes
-  // only the flag runs at the effort its model id names.
-  const routing = readFileSync(routingPath, 'utf8');
-  assert.match(routing, /A Gemini model takes its effort only from its model id\./);
-  for (const file of agentFiles.filter(f => f.startsWith('gemini-'))) {
-    const { front } = parseAgent(readFileSync(`${agentsDir}${file}`, 'utf8'));
-    assert.equal(front.model, file.slice(0, -'.md'.length), `${file} must pin the effort in its model id`);
-  }
-});

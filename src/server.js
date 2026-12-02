@@ -11,7 +11,6 @@ import { patchAccountUuid } from './account-uuid-rewrite.js';
 import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
 import { sanitizeContentBlocks, contentBlockTypesToStrip } from './content-block-sanitize.js';
-import { stripGeminiResidue } from './gemini-residue-sanitize.js';
 import { parseRequestModel, parseAdvisorModel, resetClears, refreshHeldUntil } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
 import { TopLevelFieldFinder, familyLabel, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
@@ -6876,12 +6875,6 @@ export function rewriteRequestBody(body, account, url, contentType) {
   // and no Anthropic tool-pairing rule to repair, so running them would at
   // best waste a pass and at worst corrupt a valid request.
   if (rewritesBody(account)) {
-    // A session that moves off the Gemini route replays what Gemini left in its
-    // history (`tool_use.thoughtSignature`, unsigned thinking blocks), and
-    // Anthropic refuses the whole body for it. Only the antigravity leg wants
-    // them back. Runs before the tool-pair repair because it can drop a
-    // message, and that repair must see the body that is sent.
-    if (account.quotaProvider !== 'antigravity') sendBody = stripGeminiResidue(sendBody, url, contentType);
     // Strip orphaned tool_use / tool_result blocks so a client that compacted or
     // interrupted a turn can't wedge the session with Anthropic's non-retryable
     // 400 ("tool_use ids were found without tool_result blocks").

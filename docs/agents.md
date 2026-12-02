@@ -100,11 +100,6 @@ holds the Google sign-in. With one account it picks the Google account itself. T
 account for each Google account with `antigravityAccount` set to its email (see
 [Third-party backend quota](quota.md#third-party-backend-quota)).
 
-A session that moves from a `gemini-*` model to a Claude model keeps Gemini's `tool_use.thoughtSignature` fields and
-its unsigned thinking blocks in the history, and Anthropic refuses a body that has them. TeamClaude removes them from
-each request that does not go to an account with `quotaProvider: "antigravity"`, so the session continues on the
-new model.
-
 A Gemini model takes its effort only from its model id, so each `gemini-*` agent pins the full id, such as
 `gemini-4-neon-high`. The `effort` of the agent file and the `--effort` flag of a child session do not change it.
 The routing policy states this rule for a child session.

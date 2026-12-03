@@ -83,8 +83,9 @@ The `agy` stream does not send the model's thinking, or its text between tool ca
 3. For each step that the stream reports, the hook writes the run's progress to the session state of the mod. A
    `ui.render` hook on the `ToolUse` row of `mcp__agy__run` draws it, and a `ui.render` hook on `AgentRow` sets the
    agent's label. A text delta redraws the row at most every 250 ms.
-4. The tool result ends the turn, and an `agent.report` hook puts the `agy` report in place of the text that Haiku
-   wrote.
+4. The model step after the tool result is answered by a `turn.step` hook with the `agy` report, and no request is
+   sent. The report is then the agent's final text, which a workflow's `agent()` reads. An `agent.report` hook also
+   puts the report in place of the agent's text, and reports "agy did not run" when Haiku made no call.
 
 The first prompt of a conversation is a role text and then the brief. The role text tells Gemini to do the work itself,
 to start no subagent and no background command, to ask no question during the run, and to report each denied tool call.

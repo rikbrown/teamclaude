@@ -573,3 +573,36 @@ test('the report keeps the whole response when it does not end with the text of 
 
   expect(String(called.result).startsWith('A response that agy wrote another way.\n\n---')).toBe(true)
 })
+
+const step = async ($: Engine, agentId: string, index: number) => {
+  const stream = $.turn.step({ turnId: 'turn-1', index, model: 'haiku', messageCount: 3, agentId })
+  const texts: string[] = []
+  for (;;) {
+    const item = await stream.next()
+    if (item.done) return { texts, result: item.value }
+    if (item.value.kind === 'text') texts.push(item.value.text)
+  }
+}
+
+test('the step after the run answers with the report, so a workflow reads it as the final text', async ($, on) => {
+  const { child } = engine(on, { agentIds: ['wf-1'] })
+  on('turn.step', async function* (_, e) {
+    yield { kind: 'text', index: 0, text: 'model text' } as const
+    return { turnId: e.turnId, index: e.index, answer: 'model text', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+  child.stdout = [started, result('The work is done.')]
+  const report = 'The work is done.\n\n---\nagy: ' + MODEL + ', conversation ' + CONVERSATION + ', 0 tool calls, 12 s'
+
+  await $.agent.spawn(spawnInput())
+  const called = await callRun($ as never, 'wf-1')
+  expect(called.result).toBe(report)
+  expect((called as { isEnd?: boolean }).isEnd).toBeUndefined()
+
+  const answered = await step($, 'wf-1', 1)
+  expect(answered.texts).toEqual([report])
+  expect(answered.result.answer).toBe(report)
+  expect(answered.result.stopReason).toBe('end_turn')
+
+  expect((await step($, 'wf-1', 2)).result.answer).toBe('model text')
+  expect((await step($, 'another-agent', 0)).result.answer).toBe('model text')
+})

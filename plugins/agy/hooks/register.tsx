@@ -44,7 +44,7 @@ Brief:
 
 `
 
-type Job = { model: string; cwd?: string; prompt: string; conversationId?: string; report?: string }
+type Job = { model: string; cwd?: string; prompt: string; conversationId?: string; report?: string; isAnswerDue?: boolean }
 type Kept = { model: string; cwd?: string; conversationId: string; at: number }
 const KEPT_MS = 30 * 24 * 60 * 60 * 1000
 const keptKey = (agentId: string) => `conversation:${agentId}`
@@ -216,10 +216,11 @@ export const register: Register = on => {
         ]
           .filter(Boolean)
           .join('\n\n')
-    return { result: job.report, isEnd: true }
+    job.isAnswerDue = true
+    return { result: job.report }
   }).catch(async ($, e) => {
     if (e.agentId) await update($, memberOf(activities, { requestId: e.agentId }), () => null).catch(() => undefined)
-    return { result: 'agy: the run hook failed. Read the debug log of the session.', isEnd: true }
+    return { result: 'agy: the run hook failed. Read the debug log of the session.' }
   })
 
   on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
@@ -268,6 +269,18 @@ export const register: Register = on => {
     if (!e.props.type.startsWith(PREFIX)) return next(e)
     const label = await read($, memberOf(activities, e))
     return next(label ? { ...e, props: { ...e.props, label } } : e)
+  })
+
+  // The step after the run's tool result is answered with the report, and no request is sent: the report becomes the
+  // agent's final text, which a workflow's agent() reads (agent.report is not raised there).
+  on('turn.step', async function* ($, e, next) {
+    const job = e.agentId ? jobs.get(e.agentId) : undefined
+    if (!job?.isAnswerDue || job.report === undefined) return yield* next(e)
+    job.isAnswerDue = false
+    const answer = job.report
+    yield { kind: 'text', index: 0, text: answer } as const
+    yield { kind: 'stop', stopReason: 'end_turn', usage: null } as const
+    return { turnId: e.turnId, index: e.index, answer, toolUses: [], stopReason: 'end_turn', usage: null }
   })
 
   on('agent.report', async ($, e, next) => {

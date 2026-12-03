@@ -1,4 +1,9 @@
-import type { Register } from 'claude-code'
+import { atom, memberOf, read, update } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { AgyRun } from '../types'
+import { activityOf, applyEvent, clip, emptyRun, formatSeconds, summaryOf } from './progress'
+import type { StreamEvent } from './progress'
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const
 const PREFIX = 'agy:'
@@ -33,14 +38,23 @@ type Job = { model: string; cwd?: string; prompt: string; conversationId?: strin
 type Kept = { model: string; cwd?: string; conversationId: string; at: number }
 const KEPT_MS = 30 * 24 * 60 * 60 * 1000
 const keptKey = (agentId: string) => `conversation:${agentId}`
-type StreamEvent = {
-  event?: string
-  conversation_id?: string
-  step_update?: { step_type?: string; state?: string; tool_name?: string; tool_info?: { error?: { message?: string } } }
-  result?: { status?: string; response?: string; error?: unknown; conversation_id?: string; duration_seconds?: number }
-}
-
 const jobs = new Map<string, Job>()
+
+const runs = atom({ plugin: 'agy', key: 'run' } as const, null)
+const activities = atom({ plugin: 'agy', key: 'activity' } as const, null)
+// A text delta redraws the row at most this often; a step that starts or ends redraws it at once.
+const FLUSH_MS = 250
+const COLLAPSED_STEPS = 8
+const MARKS = { ACTIVE: '▸', DONE: '✓', ERROR: '✗' } as const
+const MARK_COLORS = { ACTIVE: undefined, DONE: 'green', ERROR: 'red' } as const
+
+const publish = async ($: EngineInterface, toolUseId: string, agentId: string, run: AgyRun) => {
+  const snapshot: AgyRun = { ...run, steps: [...run.steps] }
+  await Promise.all([
+    update($, memberOf(runs, { requestId: toolUseId }), () => snapshot),
+    update($, memberOf(activities, { requestId: agentId }), () => (run.isEnded ? null : activityOf(run))),
+  ])
+}
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -117,20 +131,27 @@ export const register: Register = on => {
 
     let pending = ''
     let stderr = ''
-    let toolCalls = 0
     let result: StreamEvent['result']
     const failures: string[] = []
-    const read = (line: string) => {
-      if (!line.trim()) return
+    const run = emptyRun(job.model)
+    let flushedAt = Number.NEGATIVE_INFINITY
+    // The progress view must not fail the run: a failed state write only leaves the row out of date.
+    const flush = async (isNow: boolean) => {
+      const now = await $.clock.now()
+      if (!isNow && now - flushedAt < FLUSH_MS) return
+      flushedAt = now
+      await publish($, e.tool_use_id, agentId, run).catch(() => undefined)
+    }
+    const parse = (line: string) => {
+      if (!line.trim()) return false
       let event: StreamEvent
       try {
         event = JSON.parse(line) as StreamEvent
       } catch {
-        return
+        return false
       }
       if (event.conversation_id) job.conversationId = event.conversation_id
       const step = event.step_update
-      if (step?.step_type === 'tool' && step.state === 'DONE') toolCalls += 1
       if (step?.step_type === 'tool' && step.state === 'ERROR') {
         failures.push(`- ${step.tool_name ?? 'tool'}: ${step.tool_info?.error?.message ?? 'error'}`)
       }
@@ -138,7 +159,9 @@ export const register: Register = on => {
         result = event.result
         if (result.conversation_id) job.conversationId = result.conversation_id
       }
+      return applyEvent(run, event)
     }
+    await flush(true)
     for await (const chunk of child) {
       if (chunk.stream === 'stderr') {
         stderr = (stderr + chunk.text).slice(-2000)
@@ -147,10 +170,15 @@ export const register: Register = on => {
       pending += chunk.text
       const lines = pending.split('\n')
       pending = lines.pop() ?? ''
-      lines.forEach(read)
+      const isStepChange = lines.map(parse).some(Boolean)
+      await flush(isStepChange)
     }
-    read(pending)
+    parse(pending)
     const ended = await child.result
+    run.isEnded = true
+    if (result?.duration_seconds !== undefined) run.seconds = result.duration_seconds
+    await flush(true)
+    const toolCalls = run.toolCalls
     if (job.conversationId) {
       const kept: Kept = { model: job.model, cwd: job.cwd, conversationId: job.conversationId, at: await $.clock.now() }
       await $.store.set(keptKey(agentId), kept)
@@ -177,7 +205,58 @@ export const register: Register = on => {
           .filter(Boolean)
           .join('\n\n')
     return { result: job.report, isEnd: true }
-  }).catch(() => ({ result: 'agy: the run hook failed. Read the debug log of the session.', isEnd: true }))
+  }).catch(async ($, e) => {
+    if (e.agentId) await update($, memberOf(activities, { requestId: e.agentId }), () => null).catch(() => undefined)
+    return { result: 'agy: the run hook failed. Read the debug log of the session.', isEnd: true }
+  })
+
+  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    if (e.props.tool !== TOOL) return next(e)
+    const [row, run] = await Promise.all([next(e), read($, memberOf(runs, e))])
+    if (!run) return row
+    const { Box, Text } = $.ui.resolve(e)
+    const width = Math.max(40, (e.viewport?.columns ?? 100) - 6)
+    const isLive = e.props.isRunning && !run.isEnded
+    const shown = e.props.isExpanded ? run.steps : isLive ? run.steps.slice(-COLLAPSED_STEPS) : []
+    const hidden = run.dropped + run.steps.length - shown.length
+    const toolWidth = Math.min(18, Math.max(...shown.map(step => step.tool.length), 0) + 1)
+    const lastLine = run.response.trim().split('\n').at(-1) ?? ''
+
+    return (
+      <Box flexDirection="column">
+        {row}
+        <Box flexDirection="column" paddingLeft={5} key="agy-progress">
+          {hidden > 0 && (
+            <Text dimColor>
+              … {hidden} earlier {hidden === 1 ? 'step' : 'steps'}
+              {e.props.isExpanded ? ' not kept' : ' (ctrl+o to show all)'}
+            </Text>
+          )}
+          {shown.map(step => (
+            <Text key={`step-${step.index}`} dimColor={step.state === 'DONE'}>
+              <Text color={MARK_COLORS[step.state]}>{MARKS[step.state]}</Text> {step.tool.padEnd(toolWidth)}
+              {clip(step.error ? `${step.detail}: ${step.error}` : step.detail, width - toolWidth - 10)}
+              {step.seconds === undefined ? '' : `  ${formatSeconds(step.seconds)}`}
+            </Text>
+          ))}
+          {isLive && lastLine && (
+            <Text dimColor italic>
+              {clip(lastLine, width)}
+            </Text>
+          )}
+          <Text dimColor key="agy-summary">
+            {summaryOf(run)}
+          </Text>
+        </Box>
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'AgentRow' }, async ($, e, next) => {
+    if (!e.props.type.startsWith(PREFIX)) return next(e)
+    const label = await read($, memberOf(activities, e))
+    return next(label ? { ...e, props: { ...e.props, label } } : e)
+  })
 
   on('agent.report', async ($, e, next) => {
     const answered = await next(e)

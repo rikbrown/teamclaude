@@ -11,7 +11,7 @@ your own `agy` sign-in, and gives the `agy` report back as the agent's report.
 | `agy:gemini-4-neon-xhigh`   | `gemini-4-neon-xhigh`    |
 
 It is a Claude Code **mod**: a plugin of function hooks. Mods are an early-access feature, so a Claude Code update can
-change the API under it. Tested on Claude Code 2.1.333 with `agy` 1.5.20.
+change the API under it. Tested on Claude Code 2.1.335 with `agy` 1.5.23.
 
 ## Install
 
@@ -52,6 +52,26 @@ Tool calls that failed or that a hook denied. The run continued after each:
 
 The last two lines are there only when a tool call failed or a hook denied one.
 
+## Progress
+
+While `agy` runs, the `agy - run` row in the agent's transcript lists its tool calls as the stream reports them:
+
+```
+agy - run (MCP)
+     … 6 earlier steps (ctrl+o to show all)
+     ✓ run_command  ls -la                                  1s
+     ✗ read_file    /tmp/README.md: file does not exist
+     ▸ run_command  scripts/typecheck connections
+     gemini-4-neon-high · 9 tool calls · 41k tokens
+```
+
+The row shows the last 8 steps and the end of the response text that `agy` streamed so far. After the run, the row shows
+only the last line, with the duration. Ctrl+O shows every step: the row keeps the last 200.
+
+The agent's row in the agent list shows the latest `agy` step in place of the progress text of Haiku.
+
+The `agy` stream does not send the model's thinking, or its text between tool calls.
+
 ## How it works
 
 1. An `agent.spawn` hook keeps the brief and starts the agent on Haiku at low effort, with the tool
@@ -59,7 +79,10 @@ The last two lines are there only when a tool call failed or a hook denied one.
 2. Haiku calls the tool. A `tool.run` hook runs
    `agy -p <prompt> --output-format stream-json --model <id> --dangerously-skip-permissions`, in the directory of the
    agent, and reads the stream. On a later message it adds `--conversation <id>`.
-3. The tool result ends the turn, and an `agent.report` hook puts the `agy` report in place of the text that Haiku
+3. For each step that the stream reports, the hook writes the run's progress to the session state of the mod. A
+   `ui.render` hook on the `ToolUse` row of `mcp__agy__run` draws it, and a `ui.render` hook on `AgentRow` sets the
+   agent's label. A text delta redraws the row at most every 250 ms.
+4. The tool result ends the turn, and an `agent.report` hook puts the `agy` report in place of the text that Haiku
    wrote.
 
 The first prompt of a conversation is a role text and then the brief. The role text tells Gemini to do the work itself,

@@ -1,7 +1,7 @@
 {
   "name": "agy",
   "displayName": "Antigravity agents",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Gemini agent types that run the Antigravity CLI (agy) in its own harness.",
   "author": {
     "name": "Rik Brown",
@@ -16,5 +16,6 @@
     "agy",
     "agent",
     "mod"
-  ]
+  ],
+  "types": "./types/index.d.ts"
 }

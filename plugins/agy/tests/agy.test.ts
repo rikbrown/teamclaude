@@ -1,5 +1,13 @@
-import type { AgentReportInput, AgentSpawnInput, On, ProcessSpawnChunk, ProcessSpawnRequest } from 'claude-code'
+import type {
+  AgentReportInput,
+  AgentSpawnInput,
+  On,
+  ProcessSpawnChunk,
+  ProcessSpawnRequest,
+  RenderPropsOf,
+} from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
 
 const TOOL = 'mcp__agy__run'
 const TYPE = 'agy:gemini-4-neon-high'
@@ -71,7 +79,14 @@ const engine = (on: On, { agentIds = [], stored = {}, now = 0 }: World = {}) => 
   const kept = memoryStore(on, stored)
   const spawns: AgentSpawnInput[] = []
   const runs: ProcessSpawnRequest[] = []
-  const child: { stdout: string[]; stderr: string; code: number | null; signal: string | null } = {
+  const child: {
+    stdout: string[]
+    stderr: string
+    code: number | null
+    signal: string | null
+    // Runs before the child writes stdout line `index`, after the mod has read the lines before it.
+    before?: (index: number) => Promise<void>
+  } = {
     stdout: [],
     stderr: '',
     code: 0,
@@ -84,7 +99,10 @@ const engine = (on: On, { agentIds = [], stored = {}, now = 0 }: World = {}) => 
   on('agent.report', (_, e) => ({ text: e.text }))
   on('process.spawn', async function* (_, e) {
     runs.push(e)
-    for (const text of child.stdout) yield { stream: 'stdout', text } satisfies ProcessSpawnChunk
+    for (const [index, text] of child.stdout.entries()) {
+      await child.before?.(index)
+      yield { stream: 'stdout', text } satisfies ProcessSpawnChunk
+    }
     if (child.stderr) yield { stream: 'stderr', text: child.stderr } satisfies ProcessSpawnChunk
     return { value: { code: child.code, signal: child.signal } }
   })
@@ -342,4 +360,181 @@ test('the spawn and the report of another agent type pass unchanged', async ($, 
 
   expect(spawns).toEqual([input])
   expect(reported.text).toBe('Found it.')
+})
+
+const toolStepWith = (index: number, state: 'ACTIVE' | 'DONE' | 'ERROR', tool_name: string, parameters: object, extra = {}) =>
+  line({
+    event: 'step_update',
+    step_update: { step_index: index, step_type: 'tool', state, tool_name, tool_info: { parameters }, ...extra },
+  })
+const responseStep = (state: 'ACTIVE' | 'DONE', extra: object) =>
+  line({ event: 'step_update', step_update: { step_index: 9, step_type: 'agent_response', state, ...extra } })
+
+const rowProps = (toolUseId: string) =>
+  ({ tool_use_id: toolUseId, tool: TOOL, input: {}, isRunning: true, isErrored: false, isInterrupted: false }) as const
+
+const mountRow = ($: Engine, toolUseId: string, props: object) =>
+  $.ui.mount({
+    plugin: 'agy',
+    surface: 'terminal',
+    component: 'ToolUse',
+    requestId: toolUseId,
+    props: { ...rowProps(toolUseId), ...props } as unknown as RenderPropsOf['ToolUse'],
+  })
+
+type StateWrite = { key: string; id?: string; value: unknown }
+
+const recordState = (on: On) => {
+  const writes: StateWrite[] = []
+  on('state.set', (_, e, next) => {
+    writes.push(e as StateWrite)
+    return next(e)
+  })
+  const runId = () => writes.find(write => write.key === 'run')?.id ?? ''
+  const activity = (agentId: string) => writes.findLast(write => write.key === 'activity' && write.id === agentId)?.value
+  return { runId, activity }
+}
+
+// The label that the mod passes on to the engine's own agent row.
+const recordAgentRowLabels = (on: On) => {
+  const labels: string[] = []
+  on('ui.render', { component: 'AgentRow' }, (_, e, next) => {
+    labels.push(e.props.label)
+    return next(e)
+  })
+  return labels
+}
+
+const mountAgentRow = ($: Engine, agentId: string) =>
+  $.ui.mount({
+    plugin: 'agy',
+    surface: 'terminal',
+    component: 'AgentRow',
+    requestId: agentId,
+    props: { id: agentId, type: TYPE, label: 'Haiku summary', status: 'running' } as unknown as RenderPropsOf['AgentRow'],
+  })
+
+test('the run row lists each agy step while agy runs, and the activity follows the latest step', async ($, on) => {
+  const { child } = engine(on, { agentIds: ['live-1'] })
+  const state = recordState(on)
+  const seen: { row: boolean; error: boolean; activity: unknown }[] = []
+  let row: Awaited<ReturnType<typeof mountRow>> | undefined
+  child.stdout = [
+    started,
+    toolStepWith(2, 'ACTIVE', 'run_command', { CommandLine: 'ls -la' }),
+    toolStepWith(2, 'DONE', 'run_command', { CommandLine: 'ls -la' }, { duration_seconds: 0.8 }),
+    toolStepWith(4, 'ERROR', 'read_file', { Path: '/repo/README.md' }, {
+      tool_info: { parameters: { Path: '/repo/README.md' }, error: { message: 'file does not exist' } },
+    }),
+    responseStep('ACTIVE', { text_delta: 'Half of the answer' }),
+    result('The answer.'),
+  ]
+  child.before = async index => {
+    if (index !== 2 && index !== 5) return
+    row ??= await mountRow($, state.runId(), { isRunning: true })
+    await row.redraw()
+    seen.push({
+      row: Boolean(await row.find({ text: /run_command\s*ls -la/ })),
+      error: Boolean(await row.find({ text: /read_file.*file does not exist/ })),
+      activity: state.activity('live-1'),
+    })
+  }
+
+  await $.agent.spawn(spawnInput())
+  await callRun($ as never, 'live-1')
+
+  expect(seen).toEqual([
+    { row: true, error: false, activity: 'run_command ls -la' },
+    { row: true, error: true, activity: 'read_file /repo/README.md' },
+  ])
+  expect(state.activity('live-1')).toBeNull()
+})
+
+test('the agent row shows the latest agy step in place of the wrapper text', async ($, on) => {
+  const { child } = engine(on, { agentIds: ['label-1'] })
+  const labels = recordAgentRowLabels(on)
+  let agentRow: Awaited<ReturnType<typeof mountAgentRow>> | undefined
+  let during: string | undefined
+  child.stdout = [started, toolStepWith(2, 'ACTIVE', 'run_command', { CommandLine: 'pnpm test' }), result('Done.')]
+  child.before = async index => {
+    if (index !== 2) return
+    agentRow = await mountAgentRow($, 'label-1')
+    during = labels.at(-1)
+  }
+
+  await $.agent.spawn(spawnInput())
+  await callRun($ as never, 'label-1')
+  await agentRow?.redraw()
+
+  expect(during).toBe('run_command pnpm test')
+  expect(labels.at(-1)).toBe('Haiku summary')
+})
+
+test('after the run, the row folds to a summary, and ctrl+o shows every step', async ($, on) => {
+  const { child } = engine(on, { agentIds: ['done-1'] })
+  const state = recordState(on)
+  child.stdout = [
+    started,
+    ...Array.from({ length: 10 }, (_, index) => [
+      toolStepWith(index, 'ACTIVE', 'run_command', { CommandLine: `step ${index}` }),
+      toolStepWith(index, 'DONE', 'run_command', { CommandLine: `step ${index}` }),
+    ]).flat(),
+    responseStep('DONE', { usage: { total_tokens: 41_200 } }),
+    result('The answer.', { duration_seconds: 72 }),
+  ]
+
+  await $.agent.spawn(spawnInput())
+  await callRun($ as never, 'done-1')
+
+  const folded = await mountRow($, state.runId(), { isRunning: false })
+  expect(await folded.find({ text: `${MODEL} · 10 tool calls · 41k tokens · 1m 12s` })).toBeTruthy()
+  expect(await folded.find({ text: 'step 0' })).toBeUndefined()
+
+  await folded.redraw({ ...rowProps(state.runId()), isRunning: false, isExpanded: true })
+  expect(await folded.findAll({ type: 'Text', text: /run_command\s*step \d/ })).toHaveLength(10)
+})
+
+test('a long run shows its last eight steps and counts the earlier ones', async ($, on) => {
+  const { child } = engine(on, { agentIds: ['long-1'] })
+  const state = recordState(on)
+  let counted = false
+  child.stdout = [
+    started,
+    ...Array.from({ length: 12 }, (_, index) => toolStepWith(index, 'DONE', 'read_file', { Path: `f${index}.ts` })),
+    result('The answer.'),
+  ]
+  child.before = async index => {
+    if (index !== 13) return
+    const row = await mountRow($, state.runId(), { isRunning: true })
+    counted =
+      Boolean(await row.find({ text: '4 earlier steps (ctrl+o to show all)' })) &&
+      (await row.findAll({ type: 'Text', text: /read_file\s*f\d+\.ts/ })).length === 8
+  }
+
+  await $.agent.spawn(spawnInput())
+  await callRun($ as never, 'long-1')
+
+  expect(counted).toBe(true)
+})
+
+test('the row drops escape sequences and control characters from agy output', async ($, on) => {
+  const { child } = engine(on, { agentIds: ['esc-1'] })
+  const state = recordState(on)
+  let clean = false
+  child.stdout = [
+    started,
+    toolStepWith(1, 'ACTIVE', 'run_\u001b[31mcommand', { CommandLine: 'echo \u001b]0;title\u0007hi\u0008' }),
+    result('Done.'),
+  ]
+  child.before = async index => {
+    if (index !== 2) return
+    const row = await mountRow($, state.runId(), { isRunning: true })
+    const text = JSON.stringify(await row.drawn())
+    clean = text.includes('run_command') && text.includes('echo hi') && !/\\u00(1b|07|08)/.test(text)
+  }
+
+  await $.agent.spawn(spawnInput())
+  await callRun($ as never, 'esc-1')
+
+  expect(clean).toBe(true)
 })

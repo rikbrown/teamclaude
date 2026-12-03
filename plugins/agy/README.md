@@ -39,7 +39,8 @@ Agent({ subagent_type: 'agy:gemini-4-neon-high', description: '…', prompt: '<t
 A `SendMessage` to the finished agent continues the same Antigravity conversation, so Gemini keeps the memory of the
 first run. The mod keeps the conversation of each agent for 30 days.
 
-The report is the `agy` response, word for word, and a footer:
+The report is the text of the last model step of the `agy` run, word for word, and a footer. The notes that Gemini
+writes between tool calls are not in it: they show in the progress view while the run continues.
 
 ```
 <the response>

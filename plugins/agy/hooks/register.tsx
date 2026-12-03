@@ -2,7 +2,17 @@ import { atom, memberOf, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { AgyRun } from '../types'
-import { activityOf, applyEvent, clip, emptyRun, formatSeconds, summaryOf } from './progress'
+import {
+  activityOf,
+  applyEvent,
+  clip,
+  emptyReply,
+  emptyRun,
+  formatSeconds,
+  reportOf,
+  summaryOf,
+  trackReply,
+} from './progress'
 import type { StreamEvent } from './progress'
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh'] as const
@@ -134,6 +144,7 @@ export const register: Register = on => {
     let result: StreamEvent['result']
     const failures: string[] = []
     const run = emptyRun(job.model)
+    const reply = emptyReply()
     let flushedAt = Number.NEGATIVE_INFINITY
     // The progress view must not fail the run: a failed state write only leaves the row out of date.
     const flush = async (isNow: boolean) => {
@@ -159,6 +170,7 @@ export const register: Register = on => {
         result = event.result
         if (result.conversation_id) job.conversationId = result.conversation_id
       }
+      trackReply(reply, event)
       return applyEvent(run, event)
     }
     await flush(true)
@@ -194,7 +206,7 @@ export const register: Register = on => {
     ].join('\n')
     const isComplete = ended.code === 0 && result?.status === 'SUCCESS' && Boolean(result.response?.trim())
     job.report = isComplete
-      ? `${result?.response?.trim()}\n\n${footer}`
+      ? `${reportOf(result?.response ?? '', reply)}\n\n${footer}`
       : [
           `agy did not complete the task: status ${result?.status ?? 'none'}, exit code ${ended.code}, signal ${ended.signal}.`,
           result?.error ? `Error: ${JSON.stringify(result.error)}` : '',

@@ -538,3 +538,38 @@ test('the row drops escape sequences and control characters from agy output', as
 
   expect(clean).toBe(true)
 })
+
+test('the report is the text of the last model step, without the notes written between tool calls', async ($, on) => {
+  const { child } = engine(on, { agentIds: ['reply-1'] })
+  const replyStep = (index: number, text_delta: string) =>
+    line({ event: 'step_update', step_update: { step_index: index, step_type: 'agent_response', state: 'ACTIVE', text_delta } })
+  child.stdout = [
+    started,
+    replyStep(1, 'Waiting for step 6 to finish.\n'),
+    toolStepWith(2, 'DONE', 'run_command', { CommandLine: 'sleep 30' }),
+    replyStep(3, '### Summary\n'),
+    replyStep(3, 'The work is done.\n'),
+    result('Waiting for step 6 to finish.\n### Summary\nThe work is done.\n'),
+  ]
+
+  await $.agent.spawn(spawnInput())
+  const called = await callRun($ as never, 'reply-1')
+
+  expect(called.result).toBe(
+    '### Summary\nThe work is done.\n\n---\nagy: ' + MODEL + ', conversation ' + CONVERSATION + ', 1 tool calls, 12 s',
+  )
+})
+
+test('the report keeps the whole response when it does not end with the text of the last model step', async ($, on) => {
+  const { child } = engine(on, { agentIds: ['reply-2'] })
+  child.stdout = [
+    started,
+    line({ event: 'step_update', step_update: { step_index: 1, step_type: 'agent_response', state: 'DONE', text_delta: 'Streamed.' } }),
+    result('A response that agy wrote another way.'),
+  ]
+
+  await $.agent.spawn(spawnInput())
+  const called = await callRun($ as never, 'reply-2')
+
+  expect(String(called.result).startsWith('A response that agy wrote another way.\n\n---')).toBe(true)
+})

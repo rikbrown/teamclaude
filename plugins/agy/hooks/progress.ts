@@ -31,6 +31,30 @@ const DETAIL_KEYS = [
 ]
 const STATES = new Set<string>(['ACTIVE', 'DONE', 'ERROR'])
 
+// The text of the latest model step that wrote text, by its step_index.
+export type Reply = { index: number; text: string }
+
+export const emptyReply = (): Reply => ({ index: -1, text: '' })
+
+export const trackReply = (reply: Reply, event: StreamEvent) => {
+  const step = event.step_update
+  if (step?.step_type !== 'agent_response' || !step.text_delta) return
+  const index = step.step_index ?? -1
+  if (index !== reply.index) {
+    reply.index = index
+    reply.text = ''
+  }
+  reply.text += step.text_delta
+}
+
+// agy's result.response joins the text of every model step, notes written between tool calls too. The report is the text
+// of the last step; the whole response stays where the stream does not end with that text.
+export const reportOf = (response: string, reply: Reply) => {
+  const whole = response.trim()
+  const last = reply.text.trim()
+  return last && whole.endsWith(last) ? last : whole
+}
+
 export const emptyRun = (model: string): AgyRun => ({
   model,
   steps: [],

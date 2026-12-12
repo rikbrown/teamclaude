@@ -2,11 +2,11 @@
 
 A Claude Code plugin that ships in this repo: **one named subagent per model and effort level**,
 plus the routing policy that goes with them. Install it and a session can say "dispatch
-`rikclaude-agents:gpt-6.2-astra-high`" and get exactly that model at exactly that effort, every
+`rikclaude-agents:gpt-6.3-astra-high`" and get exactly that model at exactly that effort, every
 time.
 
 The models it names are the ones a TeamClaude fleet serves — `claude-fable-5-2[1m]`, `claude-opus-5-5[1m]`, `claude-sonnet-5-5[1m]` and `claude-haiku-5-5[1m]` for Claude,
-`gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-luna` and `gpt-6.1-terra` through the [Codex sidecar](openai.md). On a plain Claude Code
+`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6-luna` and `gpt-6.1-terra` through the [Codex sidecar](openai.md). On a plain Claude Code
 install, with no fleet behind it, the GPT agents resolve to model ids nothing can answer.
 
 ## Why an agent definition and not the `model` parameter
@@ -14,7 +14,7 @@ install, with no fleet behind it, the GPT agents resolve to model ids nothing ca
 The Agent tool takes a per-call `model` parameter, and it looks like it solves this. It does not:
 
 - It is an **alias enum** — `sonnet | opus | haiku | fable` — so it cannot name a custom model id
-  at all. `gpt-6.2-astra` is not on the list.
+  at all. `gpt-6.3-astra` is not on the list.
 - It carries **no effort**. A dispatch that names a model inherits the parent session's effort,
   silently. Ask for a cheap second opinion from a session running at `xhigh` and you buy an `xhigh`
   second opinion.
@@ -23,9 +23,9 @@ An agent **definition** pins both, in its frontmatter:
 
 ```yaml
 ---
-name: gpt-6.2-astra-high
-description: GPT-6.2 Astra at high effort. Not in the routing table. Use only when the user or a local override names it. A design or plan review at higher effort.
-model: gpt-6.2-astra
+name: gpt-6.3-astra-high
+description: GPT-6.3 Astra at high effort. Not in the routing table. Use only when the user or a local override names it. A design or plan review at higher effort.
+model: gpt-6.3-astra
 effort: high
 ---
 ```
@@ -68,7 +68,7 @@ Each description names its role. The roster includes these model and effort pair
 | `claude-opus-5-5[1m]` | `opus-medium`, `opus-high`, `opus-xhigh` |
 | `claude-sonnet-5-5[1m]` | `sonnet-high`, `sonnet-xhigh` |
 | `claude-fable-5-2[1m]` | `fable-medium`, `fable-high`, `fable-xhigh` |
-| `gpt-6.2-astra` | `gpt-6.2-astra-medium`, `gpt-6.2-astra-high` |
+| `gpt-6.3-astra` | `gpt-6.3-astra-medium`, `gpt-6.3-astra-high` |
 | `claude-haiku-5-5[1m]` | `haiku-medium` |
 | `gpt-6-luna` | `gpt-6-luna-medium` |
 | `gpt-6.2-sol` | `gpt-6.2-sol-xhigh` |

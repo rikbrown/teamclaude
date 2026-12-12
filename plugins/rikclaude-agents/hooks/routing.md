@@ -30,8 +30,8 @@ it. Its agent prompt says if it can delegate.
 | Open coding | `rikclaude-agents:opus-high` | `claude-opus-5-5[1m]` | The coder must decide a design question, find the cause of a bug, or write model text or an eval rubric. |
 | Throwaway code | `rikclaude-agents:sonnet-high` | `claude-sonnet-5-5[1m]` | Code that is not committed. If a bug in it can reach a user, it is Settled coding. |
 | Code review | `rikclaude-agents:opus-high` | `claude-opus-5-5[1m]` | A PR, a branch, a commit or a diff, by an agent that did not write the code. |
-| Second reviewer | `rikclaude-agents:gpt-6.2-astra-medium` | `gpt-6.2-astra` | With the Code review agent, on the first review only: a risky change, or above about 400 source lines. |
-| Design or plan review | `rikclaude-agents:fable-high` + `rikclaude-agents:gpt-6.2-astra-medium` | `claude-fable-5-2[1m]` + `gpt-6.2-astra` | Before code exists. For the hardest, name `rikclaude-agents:fable-xhigh` in place of fable-high. |
+| Second reviewer | `rikclaude-agents:gpt-6.3-astra-medium` | `gpt-6.3-astra` | With the Code review agent, on the first review only: a risky change, or above about 400 source lines. |
+| Design or plan review | `rikclaude-agents:fable-high` + `rikclaude-agents:gpt-6.3-astra-medium` | `claude-fable-5-2[1m]` + `gpt-6.3-astra` | Before code exists. For the hardest, name `rikclaude-agents:fable-xhigh` in place of fable-high. |
 | Research | `rikclaude-agents:opus-medium` | `claude-opus-5-5[1m]` | Fact-finding. Use `rikclaude-agents:opus-high` to reason through how code behaves, and `rikclaude-agents:fable-high` for the widest scope. |
 | QA and browser checks | `rikclaude-agents:opus-high` | `claude-opus-5-5[1m]` | Release QA and browser checks of a change. |
 | Exploration | `rikclaude-agents:sonnet-high` | `claude-sonnet-5-5[1m]` | Locating code or summarising a module. Or the built-in `Explore` agent. Across many files, `rikclaude-agents:opus-medium`. |

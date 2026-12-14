@@ -249,9 +249,9 @@ test('the TUI keeps the full percentage and one visible error per entry at 80 co
     agyUsage: () => [{ name: 'personal', readAt: now, lastError: 'agy exited with code 1', groups }],
   });
   const lines = tui._watchOnlyLines(80).map(l => plain(fitLine(l, 80)));
-  assert.match(lines[1], /Watch-only · Antigravity \(agy\)/);
-  assert.match(lines[2], /^ personal · Gemini Models\s+5h .*%.* 7d .*100% · 23h45m/);
-  assert.match(lines[3], /^ personal · Claude and GPT models\s+5h\s+0%\s+7d\s+0%/);
+  assert.match(lines[1], /Antigravity · watch-only/);
+  assert.match(lines[2], /^ Gemini\s+5h .*%.* Wk .*100% · 23h45m/);
+  assert.match(lines[3], /^ Claude and GPT\s+5h\s+0%\s+Wk\s+0%/);
   assert.match(lines[4], /^  ⚠ agy exited with code 1 · read /);
   assert.equal(lines.filter(l => l.includes('⚠')).length, 1);
 });
@@ -267,7 +267,7 @@ test('hostile status data is cleaned before the attach TUI and status renderer d
     name: '?', fiveHour: { utilization: 1, resetAt: null }, weekly: { utilization: 0, resetAt: null },
   }] }]);
   const lines = tui._watchOnlyLines(80).map(plain);
-  assert.match(lines[2], /^ \? · \?\s+5h\s+100%\s+7d\s+0%/);
+  assert.match(lines[2], /^ \?\s+5h\s+100%\s+Wk\s+0%/);
   assert.match(lines[3], /^  ⚠ bad reading$/);
   const out = renderStatus(status, { color: false });
   assert.match(out, /\n\?\n  ⚠ bad reading\n  \?\n    5h .* 100%\n    7d .* 0%$/);

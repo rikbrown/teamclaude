@@ -3463,6 +3463,8 @@ export class TUI {
     } else if (view === 'blocklist') {
       this._renderBlocklist(lines);
     } else {
+    /** Whether the account rows drew the watch-only readings into a pane. */
+    const placed = { watch: false };
     // ── Accounts, or the login/reset panel in their place. The activity pane
     // stays under the panel so action results remain on screen.
     if (view === 'login') {
@@ -3515,7 +3517,7 @@ export class TUI {
         // The rows open on their spacer line — or, in two panes, on the pane
         // titles that take its place — so the panel starts a line down, beside
         // the first row.
-        const left = this._accountLines(rowsW, steered);
+        const left = this._accountLines(rowsW, steered, placed);
         // Local backends sit under the seats, as a readout rather than rows —
         // and on the LEFT, under the rows they belong beside, not under a
         // column of pool aggregates they are deliberately absent from.
@@ -3526,7 +3528,7 @@ export class TUI {
       lines.push(...block);
     }
 
-    if (view !== 'login' && view !== 'resets') lines.push(...this._watchOnlyLines(W));
+    if (view !== 'login' && view !== 'resets' && !placed.watch) lines.push(...this._watchOnlyLines(W));
 
     // Routing is surfaced inline on each account row (see _renderAcct): a colored
     // ► marks a route the account serves — next to the F7/S7 bar for a Fable/Sonnet
@@ -3625,9 +3627,15 @@ export class TUI {
   }
 
   /**
-   * The watch-only section under the accounts: one row per quota group of each
-   * `agyUsage` entry. Read-only by construction: these are not accounts, so no
-   * key, selection or route reaches them. Empty when the feature is off.
+   * The watch-only readings: one row per quota group of each `agyUsage` entry.
+   * Read-only by construction: these are not accounts, so no key, selection or
+   * route reaches them. Empty when the feature is off.
+   *
+   * Laid out `W` wide in the shape of an account row (`5h` and `Wk` bars; a
+   * group with no five-hour window stretches its weekly bar across both cells).
+   * Stacked under the right-hand provider pane when the rows are split (see
+   * _accountLines), else drawn full width under the rows. Entry names show only
+   * when there is more than one entry.
    * @param {number} W
    * @returns {string[]}
    */
@@ -3635,26 +3643,26 @@ export class TUI {
     const list = this.agyUsage?.() ?? [];
     if (!list.length) return [];
     const now = this.resetNow();
-    const label = (/** @type {string} */ entry, /** @type {string} */ group) => `${entry} · ${group}`;
+    const many = list.length > 1;
+    const groupName = (/** @type {string} */ name) => name.replace(/\s+models$/i, '') || name;
+    const label = (/** @type {{ name: string }} */ r, /** @type {{ name: string }} */ g) => many ? `${r.name} · ${groupName(g.name)}` : groupName(g.name);
     let longest = 0;
     for (const r of list) {
-      longest = Math.max(longest, vw(r.name));
-      for (const g of r.groups) longest = Math.max(longest, vw(label(r.name, g.name)));
+      if (many || !r.groups.length) longest = Math.max(longest, vw(r.name));
+      for (const g of r.groups) longest = Math.max(longest, vw(label(r, g)));
     }
-    const fixed = '   5h   7d '.length; // Indent, labels and gaps.
+    const fixed = '   5h   Wk '.length; // Indent, labels and gaps.
     const labelW = Math.min(36, longest, Math.max(1, W - fixed - 2 * BAR_MIN));
     const barW = Math.max(1, Math.min(BAR_MAX, Math.floor((W - fixed - labelW) / 2)));
     const column = (/** @type {string} */ text) => ` ${rpad(truncate(text, labelW), labelW)}`;
-    const lines = ['', paneTitle('Watch-only · Antigravity (agy)', W)];
+    const lines = ['', paneTitle('Antigravity · watch-only', W)];
     for (const r of list) {
       if (!r.groups.length) lines.push(`${column(r.name)}${r.lastError ? '' : `  ${dim('reading…')}`}`);
       for (const g of r.groups) {
-        const weeklyReset = g.weekly?.resetAt;
-        const five = bar(g.fiveHour?.utilization ?? null, barW, g.fiveHour?.resetAt, FIVE_HOUR_MS, null, true, now);
-        const week = bar(g.weekly?.utilization ?? null, barW, weeklyReset, SEVEN_DAY_MS, null, true, now);
-        const row = `${column(label(r.name, g.name))}  5h ${five}  7d ${week}`;
-        const reset = weeklyReset != null && weeklyReset > now ? `  resets ${resetLocalTime(weeklyReset, now, true)}` : '';
-        lines.push(reset && vw(row) + vw(reset) <= W ? row + dim(reset) : row);
+        const week = (/** @type {number} */ w) => bar(g.weekly?.utilization ?? null, w, g.weekly?.resetAt, SEVEN_DAY_MS, null, true, now);
+        lines.push(g.fiveHour
+          ? `${column(label(r, g))}  5h ${bar(g.fiveHour.utilization, barW, g.fiveHour.resetAt, FIVE_HOUR_MS, null, true, now)}  Wk ${week(barW)}`
+          : `${column(label(r, g))}  Wk ${week(barW * 2 + 5)}`);
       }
       if (r.lastError) {
         const asOf = r.readAt == null ? '' : ` · read ${resetLocalTime(r.readAt, now)}`;
@@ -4101,9 +4109,11 @@ export class TUI {
    *
    * @param {number} W columns the rows are laid out in
    * @param {Set<number>} [steered] the rows a steer sends new work to
+   * @param {{ watch: boolean }} [placed] set when the watch-only readings were
+   *   drawn into a pane, so the caller does not draw them again below
    * @returns {string[]}
    */
-  _accountLines(W, steered = this._steerRows()) {
+  _accountLines(W, steered = this._steerRows(), placed) {
     const lines = [];
     const current = this._currentRows();
     const groups = this._providerGroups();
@@ -4113,6 +4123,10 @@ export class TUI {
       lines.push(paneTitle(PROVIDERS[a.provider].label, split.leftW) + dim(PANE_GUTTER) + paneTitle(PROVIDERS[b.provider].label, split.rightW));
       const left = a.indices.flatMap(i => this._rowLines(i, split.left, current, steered));
       const right = b.indices.flatMap(i => this._rowLines(i, split.right, current, steered));
+      // The watch-only readings stack under the right-hand pane, in the rows
+      // the shorter pane leaves blank, rather than taking a full-width section.
+      const watch = placed ? this._watchOnlyLines(split.rightW) : [];
+      if (watch.length) { right.push(...watch); placed.watch = true; }
       for (let r = 0; r < Math.max(left.length, right.length); r++) {
         lines.push(fitLine(left[r] ?? '', split.leftW) + dim(PANE_GUTTER) + (right[r] ?? ''));
       }

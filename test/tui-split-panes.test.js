@@ -32,11 +32,11 @@ const rowCategoryOf = (a) => (a.type === 'oauth' || a.quota.unified5h != null ||
 
 /** Render at `width`: the frame's lines, and each row before fitLine cuts it, since the
  *  frame is always exactly `width` wide and only raw rows can show an overrun. */
-function screen(am, width, { remote = false, config = {} } = {}) {
+function screen(am, width, { remote = false, config = {}, agyUsage } = {}) {
   const tui = new TUI({
     accountManager: am, config: { proxy: { port: 1 }, accounts: [], routes: [], ...config }, sx: null,
     saveConfig: async () => {}, syncAccounts: async () => 0, onQuit: () => {}, probeQuota: () => {},
-    remote,
+    remote, agyUsage,
   });
   // The fleet panel would take its third of the line beside the panes; these
   // tests are about how the panes divide the whole of it (tui-fleet.test.js
@@ -497,4 +497,35 @@ test('attach mode draws the same panes from a status payload', () => {
   const rows = accountRows(lines);
   assert.deepEqual(currentNames(rows.map(r => halves(r)[0])), ['b@x.com']);
   assert.deepEqual(currentNames(rows.map(r => halves(r)[1])), ['me@x.com'], 'the Codex namesake, not the Claude one');
+});
+
+// Watch-only Antigravity readings (agy-usage.js): one Gemini group as `agy usage` reports it.
+const agyReading = (fiveHour) => () => [{ name: 'agy', readAt: Date.now(), lastError: null, groups: [{
+  name: 'Gemini Models',
+  fiveHour: fiveHour ? { utilization: 0.05, resetAt: Date.now() + h } : null,
+  weekly: { utilization: 0.5, resetAt: Date.now() + 72 * h },
+}] }];
+
+test('watch-only readings stack under the right-hand pane when the rows split', () => {
+  const am = fleet([claude('a@x.io'), claude('b@x.io'), codex('c@x.io')]);
+  assert.ok(splits(am, 200));
+  const { lines } = screen(am, 200, { agyUsage: agyReading(true) });
+  const list = listLines(lines);
+  const title = list.findIndex(l => l.includes('Antigravity · watch-only'));
+  assert.ok(title > 0, 'the pane title is drawn among the rows');
+  assert.ok(list[title].indexOf('Antigravity') > list[title].indexOf(GUTTER), 'in the right-hand pane');
+  assert.match(halves(list[title + 1])[1], /^ Gemini\s+5h .*5%.*Wk .*50%/);
+  assert.equal(lines.filter(l => l.includes('Antigravity')).length, 1, 'and not again full width below');
+});
+
+test('watch-only readings go full width under a single list, a lone weekly window across both cells', () => {
+  const am = fleet([claude('a@x.io'), claude('b@x.io'), codex('c@x.io')]);
+  const width = [60, 70, 80, 90].find(w => !splits(am, w));
+  assert.ok(width, 'some width draws one list');
+  const { lines } = screen(am, width, { agyUsage: agyReading(false) });
+  const title = lines.findIndex(l => l.includes('Antigravity · watch-only'));
+  assert.ok(title > 0);
+  assert.ok(!lines[title].includes(GUTTER));
+  assert.match(lines[title + 1], /^ Gemini\s+Wk /);
+  assert.doesNotMatch(lines[title + 1], / 5h /);
 });

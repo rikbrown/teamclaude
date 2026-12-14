@@ -117,6 +117,22 @@ export function backendQuotaRows(backend, now) {
   return { rows: rows, text: !rows.length && b.text ? (b.label || 'Quota') + ': ' + b.text : null };
 }
 
+// The bars one watch-only Antigravity group draws (agy-usage.js): its 5-hour
+// and weekly windows, whichever it reports. A window with no reset time has
+// not started, and draws no countdown.
+/** @param {any} group */
+export function agyGroupRows(group) {
+  var g = group || {};
+  /** @type {Array<{ label: string, utilization: number, resetAt: number|null }>} */
+  var rows = [];
+  [{ key: 'fiveHour', label: '5h' }, { key: 'weekly', label: '7d' }].forEach(function (d) {
+    var w = g[d.key];
+    if (!w || typeof w.utilization !== 'number') return;
+    rows.push({ label: d.label, utilization: w.utilization, resetAt: typeof w.resetAt === 'number' ? w.resetAt : null });
+  });
+  return rows;
+}
+
 // What an account has spent, cache included. `totalInputTokens` counts uncached
 // input only, which on Claude Code traffic is ~0.05% of the input side — a
 // total without the cache fields understates the account by orders of magnitude.
@@ -822,7 +838,7 @@ const SHARED_HELPERS = [
   scopedWeeklyRows, accountTokens, modelLabel, recentModelLabels, providerLabel, accountGroups, thresholdBadgeText, accountBadges, sessionRows, sessionPinsText, steersText, formatSteerLeft, filterSessionRows, sortRows, uniqSorted,
   switchRequest, switchOutcome, accountControlRequest, accountControlOutcome, thresholdRequest, thresholdPercentText, thresholdOutcome, routeRows, problems, usageFor,
   outsideSpendText, forecastText, fleetForecastText, showSessionRow, showWeeklyRow, callerCan, callerNotice, cardNoteKey, cardNoteFor, backendQuotaRows,
-  creditText,
+  creditText, agyGroupRows,
 ].map(fn => fn.toString()).join('\n\n');
 
 // The constants ride along: `problems` closes over the thresholds and
@@ -999,6 +1015,10 @@ const PAGE = `<!doctype html>
     </div>
     <h2>Accounts</h2>
     <div id="accounts"></div>
+    <div id="watchWrap" style="display:none">
+      <h2>Watch-only · Antigravity (agy)</h2>
+      <div id="watch"></div>
+    </div>
     <div id="usageViewWrap" class="actions" style="display:none"></div>
     <div id="clientsWrap" style="display:none">
       <h2 id="clientsHeading">Clients</h2>
@@ -1111,6 +1131,31 @@ ${SHARED_HELPERS}
       : '';
     row.appendChild(el('span', 'val', (pct == null ? '?' : Math.round(pct * 100) + '%') + reset));
     return row;
+  }
+
+  // The watch-only Antigravity readings (config.agyUsage): read-only cards with
+  // no controls, since these are not accounts and nothing routes to them.
+  function renderWatch(list) {
+    var wrap = document.getElementById('watchWrap');
+    var box = document.getElementById('watch');
+    box.textContent = '';
+    var items = Array.isArray(list) ? list : [];
+    wrap.style.display = items.length ? '' : 'none';
+    items.forEach(function (r) {
+      var card = el('div', 'card');
+      var head = el('div', 'row');
+      head.appendChild(el('span', 'name', String(r && r.name || '?')));
+      head.appendChild(el('span', 'badge meta', 'watch-only'));
+      var read = r && r.readAt != null ? fmtAgo(r.readAt) : '';
+      if (read) head.appendChild(el('span', 'tag', 'read ' + read));
+      card.appendChild(head);
+      if (r && r.lastError) card.appendChild(el('div', 'blocked', '\u26a0 ' + r.lastError + (read ? ' (showing the last good reading)' : '')));
+      (Array.isArray(r && r.groups) ? r.groups : []).forEach(function (g) {
+        card.appendChild(el('div', 'usage', String(g && g.name || '?')));
+        agyGroupRows(g).forEach(function (row) { card.appendChild(quotaRow(row.label, row.utilization, row.resetAt)); });
+      });
+      box.appendChild(card);
+    });
   }
 
   // A "Model" row under Session: what this account is serving right now.
@@ -1553,6 +1598,7 @@ ${SHARED_HELPERS}
         box.appendChild(renderAccount(a, s.currentAccount, currentAccounts, s.switchThreshold, s.switchThresholds, s.caller));
       });
     });
+    renderWatch(s.agyUsage);
     renderProblems(s);
     renderRoutes(s);
     renderClients(s.clients);

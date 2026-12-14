@@ -131,6 +131,26 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
     lines.push('');
   }
 
+  // Watch-only Antigravity readings (config.agyUsage, agy-usage.js): read by
+  // running the agy CLI, listed apart because they are not accounts and no
+  // request is ever routed to them.
+  const agy = Array.isArray(status.agyUsage) ? status.agyUsage : [];
+  if (agy.length) {
+    lines.push(paint.bold('Watch-only · Antigravity (agy)'));
+    for (const reading of agy) {
+      const read = parseTs(reading?.readAt);
+      lines.push(`${nameText(reading?.name)}${read ? paint.dim(` · read ${formatAgo(read, now)}`) : ''}`);
+      if (reading?.lastError) lines.push(`  ${paint.yellow(`⚠ ${safeLine(reading.lastError, 200)}`)}`);
+      for (const group of Array.isArray(reading?.groups) ? reading.groups : []) {
+        lines.push(`  ${safeLine(group?.name, 64)}`);
+        for (const [label, w] of /** @type {const} */ ([['5h', group?.fiveHour], ['7d', group?.weekly]])) {
+          if (w) lines.push(`    ${formatQuotaLine(label, w.utilization, w.resetAt, now, paint)}`);
+        }
+      }
+    }
+    lines.push('');
+  }
+
   // Per-client usage (proxy.clientKeys) — only when something was attributed,
   // so deployments without client keys see no empty section.
   const clients = Object.entries(status.clients || {});

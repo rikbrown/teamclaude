@@ -51,6 +51,12 @@
     "cooldownMinutes": 60,
     "ask": false
   },
+  "agyUsage": {
+    "intervalSeconds": 300,
+    "accounts": [
+      { "name": "personal", "command": ["agy", "usage", "--json"] }
+    ]
+  },
   "accounts": [
     {
       "name": "primary-max",

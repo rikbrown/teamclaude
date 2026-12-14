@@ -140,6 +140,9 @@ function fleetStatus({ accountManager, hooks }) {
     }),
     probe: pick(extra.probe, ['enabled', 'intervalSeconds', 'running']),
     warm: pick(extra.warm, ['enabled', 'intervalSeconds', 'running']),
+    // Watch-only Antigravity readings (config.agyUsage): not accounts, and no
+    // tool here can name one.
+    ...(Array.isArray(extra.agyUsage) ? { agyUsage: extra.agyUsage } : {}),
     upstreamPool: upstreamPoolStatus(),
   };
 }
@@ -169,7 +172,7 @@ const READ_TOOLS = [
   {
     name: 'get_status',
     title: 'Fleet status',
-    description: 'The running proxy at a glance: server version and uptime, the account in use, and for every account its priority, whether it is disabled, whether rotation can use it right now (and why not), its session count, its known quota windows, and for an API-key account with a credit setting the prepaid credit left this cycle (source "admin" is the organization\'s cost report, "local" an estimate from replies through this proxy).',
+    description: 'The running proxy at a glance: server version and uptime, the account in use, and for every account its priority, whether it is disabled, whether rotation can use it right now (and why not), its session count, its known quota windows, and for an API-key account with a credit setting the prepaid credit left this cycle (source "admin" is the organization\'s cost report, "local" an estimate from replies through this proxy). When agyUsage is configured, an agyUsage list of Google Antigravity quota readings taken by running the agy CLI (per entry: name, readAt, lastError, and groups with fiveHour and weekly utilization and resetAt); these are watch-only, are not accounts, and cannot be routed to, pinned or switched to.',
     run: (_args, ctx) => fleetStatus(ctx),
   },
   {

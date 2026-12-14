@@ -429,6 +429,36 @@ Provider support lives entirely in `src/backend-quota.js`, matched by the host o
 - **Kimi for Coding** (`api.kimi.com`, `api.kimi.ai`) — whichever of the 5-hour, weekly and monthly windows the plan reports, in one reading. Plans differ here (newer ones drop the weekly window for a monthly one), so any of the three may be absent, and an absent one is never filled in from Kimi's legacy counters. Kimi's ratio pools lag behind an active session and can read zero while the legacy counters move; a zero ratio beside a moved counter with the same reset is treated as a placeholder and the counter wins.
 - **Moonshot Open Platform** (`api.moonshot.ai`, `api.moonshot.cn`) — the pay-as-you-go balance, as money in the region's currency.
 
+## Antigravity quota (watch-only)
+
+TeamClaude can show the quota of a Google Antigravity subscription beside your accounts, so the whole of your quota is on one screen. It is **watch-only**: an Antigravity login is never an account here, no request is ever routed to Google, and the readings feed nothing (no rotation, forecast, outside-spend or fallback).
+
+Google's terms do not allow Antigravity sign-in tokens to be used by other software, so TeamClaude never reads or handles that login. Its only source is the unmodified `agy` CLI: it runs `agy usage --json` (which spends no tokens) and reads what it prints. Turn it on with the `agyUsage` key:
+
+```json
+"agyUsage": {
+  "intervalSeconds": 300,
+  "accounts": [
+    { "name": "personal", "command": ["agy", "usage", "--json"] },
+    { "name": "work", "command": ["ssh", "workbox", "agy", "usage", "--json"] }
+  ]
+}
+```
+
+`"agyUsage": {}` is one entry named `agy` that runs the default command every 300 seconds (the minimum is 60). Entries are read one after the other, the first time at start. `command` is an argv list run with no shell.
+
+`agy` holds one login per operating-system user, so to watch a **second Google account**, give its entry a `command` that runs `agy` where that login lives: another host over `ssh`, as above, or another local user (`["sudo", "-u", "other", "agy", "usage", "--json"]`).
+
+Each entry shows one row per quota group (`Gemini Models`, `Claude and GPT models`), with its 5-hour and weekly windows:
+
+```
+ Watch-only · Antigravity (agy) ────────────────────────────
+ personal · Gemini Models          5h  5% · 3h22m  7d 50% · 3d1h  resets Thu 17 Dec 18:54
+ personal · Claude and GPT models  5h     0%       7d     0%
+```
+
+A window with no reset time has not started yet and shows no countdown. A failed read (a non-zero exit, a timeout after 30 s, a status other than `SUCCESS`, output that is not JSON) keeps the last good reading on screen and marks the entry with the error and when it was last read. The same readings are in `GET /teamclaude/status` and the MCP `get_status` tool as an `agyUsage` list (`name`, `readAt`, `lastError`, `groups`).
+
 ## Prepaid API credit
 
 The `Tok` and `Req` bars on an [API-key account](accounts.md#api-key) are per-minute **rate-limit** headroom, read from the `anthropic-ratelimit-tokens-*` and `-requests-*` headers and cleared when the minute resets. They are not money. A key that draws on **prepaid credit** has a second question: how much of the credit is left before it renews. The usual case is the monthly API credit a Claude Max ($100) or Ultra ($200) plan grants a linked Claude Console organization: it is spent first, expires at the end of each billing cycle with no rollover, and covers the Claude API and the Agent SDK (`claude -p`) but not interactive Claude Code. Such a key is typically kept as a **disabled** account that only pinned, scheduled `claude -p` jobs reach, so its Tok/Req bars read `-` nearly always.

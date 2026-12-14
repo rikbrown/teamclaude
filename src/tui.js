@@ -217,6 +217,8 @@ export function truncate(s, w) {
 // Quota bar width bounds: narrow enough that a `2d14h` label still fits, wide
 // enough that a very wide terminal doesn't turn the row into one long bar.
 const BAR_MIN = 5;
+// The watch-only rows' bars: wide enough for `50% · 3d1h`, percentage and countdown both.
+const WATCH_BAR_W = 12;
 const BAR_MAX = 20;
 
 // Floor for the account name column. It grows past this toward the longest name
@@ -924,8 +926,12 @@ export class TUI {
     versionLabel = '', updateAvailable = false,
     // Read for TMUX when the login panel copies its link. Injectable so the
     // tmux wrapping can be exercised without running inside tmux.
-    env = /** @type {Record<string, string | undefined>} */ (process.env) }) {
+    env = /** @type {Record<string, string | undefined>} */ (process.env),
+    // The watch-only Antigravity readings (agy-usage.js), as a thunk; absent in
+    // attach mode, where the account manager carries the server's copy.
+    agyUsage = /** @type {(() => import('./agy-usage.js').AgyStatus[]) | null} */ (null) }) {
     this.am = accountManager;
+    this.agyUsage = agyUsage;
     this.resetActions = resetActions ?? null;
     this.resetNow = resetNow;
     this.remote = remote;
@@ -2952,6 +2958,8 @@ export class TUI {
       }
     }
 
+    if (view !== 'login' && view !== 'resets') lines.push(...this._watchOnlyLines(W));
+
     // Routing is surfaced inline on each account row (see _renderAcct): a colored
     // ► marks a route the account serves — next to the F7/S7 bar for a Fable/Sonnet
     // route, at the row start for a general route — bold when it's the route's pin.
@@ -3020,6 +3028,40 @@ export class TUI {
     // Show cursor only in input mode
     buf += this.mode === 'input' ? `${ESC}?25h` : `${ESC}?25l`;
     this._paint(buf, force);
+  }
+
+  /**
+   * The watch-only section under the accounts: one row per quota group of each
+   * `agyUsage` entry. Read-only by construction: these are not accounts, so no
+   * key, selection or route reaches them. Empty when the feature is off.
+   * @param {number} W
+   * @returns {string[]}
+   */
+  _watchOnlyLines(W) {
+    const list = this.agyUsage ? this.agyUsage() : /** @type {any} */ (this.am).agyUsage;
+    if (!Array.isArray(list) || !list.length) return [];
+    const now = Date.now();
+    /** @param {any} w */
+    const ratio = w => (typeof w?.utilization === 'number' ? w.utilization : null);
+    /** @param {any} w */
+    const resetOf = w => (typeof w?.resetAt === 'number' ? w.resetAt : null);
+    const rows = list.flatMap((/** @type {any} */ r) => {
+      const name = safeLine(r?.name, 32) || '?';
+      const groups = Array.isArray(r?.groups) ? r.groups : [];
+      const err = r?.lastError ? safeLine(r.lastError, 120) : '';
+      const asOf = typeof r?.readAt === 'number' ? ` · read ${resetLocalTime(r.readAt, now)}` : '';
+      const mark = err ? `  ${yellow(`⚠ ${err}`)}${dim(asOf)}` : '';
+      if (!groups.length) return [{ label: name, cells: err ? '' : dim('reading…'), mark }];
+      return groups.map((/** @type {any} */ g) => {
+        const weeklyReset = resetOf(g?.weekly);
+        const cells = `5h ${bar(ratio(g?.fiveHour), WATCH_BAR_W, resetOf(g?.fiveHour), FIVE_HOUR_MS, null)}  7d ${bar(ratio(g?.weekly), WATCH_BAR_W, weeklyReset, SEVEN_DAY_MS, null)}`
+          + (weeklyReset && weeklyReset > now ? dim(`  resets ${resetLocalTime(weeklyReset, now, true)}`) : '');
+        return { label: `${name} · ${safeLine(g?.name, 40) || '?'}`, cells, mark };
+      });
+    });
+    const labelW = Math.min(36, Math.max(...rows.map(r => vw(r.label))));
+    return ['', paneTitle('Watch-only · Antigravity (agy)', W),
+      ...rows.map(r => ` ${rpad(truncate(r.label, labelW), labelW)}  ${r.cells}${r.mark}`)];
   }
 
   /**

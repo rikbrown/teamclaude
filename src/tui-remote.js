@@ -211,6 +211,8 @@ export class RemoteAccountManager {
     // this process's own — in attach mode that would name the wrong machine.
     this.versionLabel = '';
     this.updateAvailable = false;
+    /** @type {any[]} the server's watch-only Antigravity readings (agy-usage.js) */
+    this.agyUsage = [];
   }
 
   /** Mirrors AccountManager.onExtraUsage off the payload's per-account flag,
@@ -329,6 +331,8 @@ export class RemoteAccountManager {
     // both leaves the label empty and the header simply omits it.
     this.versionLabel = text(status?.server?.versionLabel ?? status?.server?.version, LABEL_MAX);
     this.updateAvailable = !!status?.server?.updateAvailable;
+    // Watch-only Antigravity readings; the TUI checks and cuts every field as it draws them.
+    this.agyUsage = Array.isArray(status?.agyUsage) ? status.agyUsage : [];
     this.status = status;
     this.connected = true;
     this.lastError = null;

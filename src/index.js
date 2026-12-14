@@ -5,7 +5,8 @@ import { createInterface } from 'node:readline';
 import { createWriteStream, existsSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
-import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
+import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister, resolveAgyUsageConfig } from './config.js';
+import { AgyUsagePoller } from './agy-usage.js';
 import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode, accountRouting, isLongLived, resolveExpiryRouting } from './account-manager.js';
@@ -654,6 +655,16 @@ async function serverCommand() {
   let creditMonitor = null;
   // Opt-in keep-warm scheduler (interval or persisted reset-target schedule).
   let warmer = null;
+  // Opt-in watch-only Antigravity readings (config.agyUsage, agy-usage.js). Shown
+  // beside the accounts and nowhere else: never an account, never routed to.
+  /** @type {AgyUsagePoller|null} */
+  let agyPoller = null;
+  /** @param {import('./agy-usage.js').AgySettings|null} settings */
+  const applyAgyUsage = settings => {
+    if (!settings) { agyPoller?.stop(); agyPoller = null; return; }
+    if (agyPoller) agyPoller.configure(settings);
+    else { agyPoller = new AgyUsagePoller(settings); void agyPoller.start(); }
+  };
   const serverStartedAt = Date.now();
   // Read once here, not per request: `teamclaude update` swaps package.json on
   // disk while this process keeps running the old code, and status must report
@@ -846,6 +857,15 @@ async function serverCommand() {
         config.warmupSeconds = diskConfig.warmupSeconds || 0;
       }
     }
+    // The watch-only Antigravity readings: a removed key stops the poller, a
+    // changed one polls again at once. A bad block is named and the one in
+    // force stays, as for adaptiveDistribution above.
+    try {
+      applyAgyUsage(resolveAgyUsageConfig(diskConfig.agyUsage));
+      config.agyUsage = diskConfig.agyUsage;
+    } catch (err) {
+      console.error(`[TeamClaude] Bad agyUsage setting in ${getConfigPath()}, keeping the current one: ${err instanceof Error ? err.message : String(err)}`);
+    }
     return { added, removed };
   };
   // One reload at a time. The sync awaits a credential re-import per
@@ -959,6 +979,10 @@ async function serverCommand() {
       // `p` key: on-demand fleet-wide quota refresh. The prober is constructed
       // after the TUI, so this is a thunk over the closure variable.
       probeQuota: () => prober?.probeAll({ forceProfile: true }),
+      // The watch-only Antigravity readings, drawn under the accounts. A thunk
+      // for the same reason: the poller starts after the TUI, and a reload can
+      // start or stop it.
+      agyUsage: () => agyPoller?.status() ?? [],
       // ctrl-c / q from the TUI: funnel through the same idempotent shutdown as
       // POSIX signals (defined below). In raw mode ctrl-c never reaches the OS as
       // a signal, so without this the process would only tear down via keypress.
@@ -1106,6 +1130,8 @@ async function serverCommand() {
     callbackSync: credentialSync.summary(),
     // The managed oxinfer instance (local-ai.js): state, pid, port, version.
     localAI: localAI.status(),
+    // Watch-only Antigravity readings, only while config.agyUsage is set.
+    ...(agyPoller ? { agyUsage: agyPoller.status() } : {}),
     probe: prober?.getStatus() || {
       enabled: false,
       intervalSeconds: config.quotaProbeSeconds || 0,
@@ -1280,6 +1306,14 @@ async function serverCommand() {
   });
   warmer.start();
 
+  // Watch-only Antigravity readings (config.agyUsage): off unless the key is
+  // set. A bad block is named at start and leaves the feature off.
+  try {
+    applyAgyUsage(resolveAgyUsageConfig(config.agyUsage));
+  } catch (err) {
+    console.error(`[TeamClaude] Bad agyUsage setting in ${getConfigPath()}, the Antigravity readings are off: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
   // The first credential-sync pass, and the daily one after it. Not awaited:
   // the store is reached over the network and the proxy serves meanwhile.
   credentialSync.start().catch(() => {});
@@ -1316,6 +1350,7 @@ async function serverCommand() {
     prober?.stop();
     creditMonitor?.stop();
     warmer?.stop();
+    agyPoller?.stop();
     credentialSync.stop();
     eventLoopMonitor.stop();
     if (quotaSaveInterval) clearInterval(quotaSaveInterval);

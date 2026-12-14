@@ -669,17 +669,32 @@ export const register: Register = on => {
           </Text>
         )}
         {decision.status === 'open'
-          ? decision.options.map(option => (
-              <Button
-                key={`option-${decision.id}-${option.key}`}
-                label={truncate(
-                  `${optionName(decision, option.key)} ${option.label}${option.key === decision.recommendation ? ' ←' : ''}`,
-                  width - 2,
-                )}
-                plain
-                onPress={() => void $.prompt.fill({ text: `${optionName(decision, option.key)} `, mode: 'insert' })}
-              />
-            ))
+          ? decision.options.map(option => {
+              const name = optionName(decision, option.key)
+              const isRecommended = option.key === decision.recommendation
+
+              // A Box inside the Button makes it a card, so the label wraps under itself, not under the option name.
+              return (
+                <Button
+                  key={`option-${decision.id}-${option.key}`}
+                  label={`${name} ${option.label}${isRecommended ? ' ←' : ''}`}
+                  plain
+                  onPress={() => void $.prompt.fill({ text: `${name} `, mode: 'insert' })}
+                >
+                  <Box flexDirection="row" gap={1}>
+                    <Box flexShrink={0}>
+                      <Text bold>{name}</Text>
+                    </Box>
+                    <Box flexShrink={1}>
+                      <Text wrap="wrap">
+                        {option.label}
+                        {isRecommended ? <Text color="green"> ←</Text> : ''}
+                      </Text>
+                    </Box>
+                  </Box>
+                </Button>
+              )
+            })
           : null}
         {decision.mentions.length > 1 ? (
           <Button

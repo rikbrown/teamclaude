@@ -115,3 +115,44 @@ test('the pane closes when the last open decision closes', async ($, on) => {
   await $.tool.call({ tool: TOOL, action: 'withdraw', items: [{ id: 'D2', ruling: 'Not needed' }] })
   expect(closed).toEqual(['decisions'])
 })
+
+test('an open decision draws each option in full, as a button that fills the prompt', async ($, on) => {
+  const filled: string[] = []
+  const long = 'A long option label that must wrap over several rows of a narrow pane and keep every word of it'
+  mock.store(on)
+  mock.clock(on)
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.root', () => ({ value: ROOT }))
+  on('tool.register', (_$, e) => ({ value: { tool: `mcp__decisions__${e.name}` } }))
+  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('prompt.fill', (_$, e) => {
+    filled.push(e.text)
+
+    return { isFilled: true }
+  })
+  on('ui.scroll', () => ({ value: {} }))
+  on('ui.toast', () => ({ value: undefined }))
+
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await $.tool.call({
+    tool: TOOL,
+    action: 'raise',
+    items: [{ ...decision('One'), options: [{ key: 'a', label: long }, { key: 'b', label: 'No' }] }],
+  })
+
+  for (const surface of SURFACES) {
+    const pane = await $.ui.mount({
+      plugin: 'decisions',
+      surface,
+      component: 'Pane',
+      requestId: 'decisions',
+      props: { title: 'Decisions', isFocused: false, bodyColumns: 30, placement: 'dock' } as unknown as RenderPropsOf['Pane'],
+    })
+    if (!(await pane.find({ key: 'option-D1-a' }))) await pane.press({ key: 'row-D1' })
+    expect(await pane.find({ key: 'option-D1-a' })).toBeTruthy()
+    expect(await pane.find({ text: long })).toBeTruthy()
+    await pane.press({ key: 'option-D1-a' })
+  }
+  expect(filled).toEqual(['D1a ', 'D1a '])
+})

@@ -4,6 +4,7 @@ import { modelGlobMatches, resolveSwitchThreshold } from './model.js';
 import { safeLine } from './safe-text.js';
 import { providerOf } from './provider.js';
 import { sanitizeCreditView } from './api-credit.js';
+import { sanitizeAgyUsage } from './agy-usage.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
 // Attach mode — the dashboard against a server running somewhere else (a
@@ -211,7 +212,7 @@ export class RemoteAccountManager {
     // this process's own — in attach mode that would name the wrong machine.
     this.versionLabel = '';
     this.updateAvailable = false;
-    /** @type {any[]} the server's watch-only Antigravity readings (agy-usage.js) */
+    /** @type {import('./agy-usage.js').AgyStatus[]} */
     this.agyUsage = [];
   }
 
@@ -331,8 +332,7 @@ export class RemoteAccountManager {
     // both leaves the label empty and the header simply omits it.
     this.versionLabel = text(status?.server?.versionLabel ?? status?.server?.version, LABEL_MAX);
     this.updateAvailable = !!status?.server?.updateAvailable;
-    // Watch-only Antigravity readings; the TUI checks and cuts every field as it draws them.
-    this.agyUsage = Array.isArray(status?.agyUsage) ? status.agyUsage : [];
+    this.agyUsage = sanitizeAgyUsage(status?.agyUsage);
     this.status = status;
     this.connected = true;
     this.lastError = null;
@@ -398,6 +398,7 @@ export function createAttachSession({ control, config, onQuit, pollMs = DEFAULT_
 
   const tui = new TUI({
     accountManager: am,
+    agyUsage: () => am.agyUsage,
     config,
     remote: true,
     resetActions: null,

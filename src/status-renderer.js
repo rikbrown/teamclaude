@@ -1,6 +1,7 @@
 import { formatMoney } from './oauth.js';
 import { findFamilyBlock, familyLabel, heldFamilyRefusals, modelGlobOverlaps, gatingUtilization, resolveMaxUsage, resolveSwitchThreshold, resolveFleetThreshold, switchThresholdDiffs, resolveMaxSpendMinor, spendCapReached } from './model.js';
 import { safeLine, sanitizeText } from './safe-text.js';
+import { sanitizeAgyUsage } from './agy-usage.js';
 import { isRefused } from './account-refusal.js';
 import { ROUTE_COLORS } from './config-ops.js';
 import { describeRouting } from './account-routing.js';
@@ -129,16 +130,16 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
   // Watch-only Antigravity readings (config.agyUsage, agy-usage.js): read by
   // running the agy CLI, listed apart because they are not accounts and no
   // request is ever routed to them.
-  const agy = Array.isArray(status.agyUsage) ? status.agyUsage : [];
+  const agy = sanitizeAgyUsage(status.agyUsage);
   if (agy.length) {
     lines.push(paint.bold('Watch-only · Antigravity (agy)'));
     for (const reading of agy) {
-      const read = parseTs(reading?.readAt);
-      lines.push(`${nameText(reading?.name)}${read ? paint.dim(` · read ${formatAgo(read, now)}`) : ''}`);
-      if (reading?.lastError) lines.push(`  ${paint.yellow(`⚠ ${safeLine(reading.lastError, 200)}`)}`);
-      for (const group of Array.isArray(reading?.groups) ? reading.groups : []) {
-        lines.push(`  ${safeLine(group?.name, 64)}`);
-        for (const [label, w] of /** @type {const} */ ([['5h', group?.fiveHour], ['7d', group?.weekly]])) {
+      const read = reading.readAt;
+      lines.push(`${reading.name}${read != null ? paint.dim(` · read ${formatAgo(read, now)}`) : ''}`);
+      if (reading.lastError) lines.push(`  ${paint.yellow(`⚠ ${reading.lastError}`)}`);
+      for (const group of reading.groups) {
+        lines.push(`  ${group.name}`);
+        for (const [label, w] of /** @type {const} */ ([['5h', group.fiveHour], ['7d', group.weekly]])) {
           if (w) lines.push(`    ${formatQuotaLine(label, w.utilization, w.resetAt, now, paint)}`);
         }
       }

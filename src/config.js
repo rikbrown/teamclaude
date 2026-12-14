@@ -6,7 +6,6 @@ import { randomBytes } from 'node:crypto';
 import { resolveUpstreamProxy, setUpstreamProxy } from './upstream-proxy.js';
 import { ensureAccountIds, accountIdsComplete } from './account-id.js';
 import { envVar, NAME, LEGACY_NAME } from './brand.js';
-import { AGY_DEFAULT_COMMAND, AGY_DEFAULT_NAME } from './agy-usage.js';
 
 export function getConfigPath() {
   const fromEnv = envVar('CONFIG');
@@ -475,43 +474,4 @@ export async function loadConfigEnsuringIds() {
   }
   if (accountIdsComplete(raw?.accounts)) return configFromFile(raw);
   return loadConfigPersistingIds();
-}
-
-export const AGY_USAGE_DEFAULT_INTERVAL_SECONDS = 300;
-export const AGY_USAGE_MIN_INTERVAL_SECONDS = 60;
-
-/**
- * `config.agyUsage`, the watch-only Antigravity readings (agy-usage.js),
- * checked and filled in. null when the key is absent: the feature is off.
- * Throws with the reason on a value it cannot use.
- *
- *   {}  →  one entry named "agy" running `agy usage --json` every 300 s
- *
- * @param {unknown} raw
- * @returns {import('./agy-usage.js').AgySettings|null}
- */
-export function resolveAgyUsageConfig(raw) {
-  if (raw == null) return null;
-  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('agyUsage must be an object');
-  const { intervalSeconds = AGY_USAGE_DEFAULT_INTERVAL_SECONDS, accounts } = /** @type {Record<string, any>} */ (raw);
-  if (typeof intervalSeconds !== 'number' || !Number.isFinite(intervalSeconds) || intervalSeconds < AGY_USAGE_MIN_INTERVAL_SECONDS) {
-    throw new Error(`agyUsage.intervalSeconds must be a number of seconds, at least ${AGY_USAGE_MIN_INTERVAL_SECONDS}`);
-  }
-  if (accounts === undefined) {
-    return { intervalSeconds, accounts: [{ name: AGY_DEFAULT_NAME, command: [...AGY_DEFAULT_COMMAND] }] };
-  }
-  if (!Array.isArray(accounts) || accounts.length === 0) throw new Error('agyUsage.accounts must be a non-empty list');
-  const names = new Set();
-  const entries = accounts.map((entry, i) => {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error(`agyUsage.accounts[${i}] must be an object`);
-    const { name = AGY_DEFAULT_NAME, command = AGY_DEFAULT_COMMAND } = entry;
-    if (typeof name !== 'string' || !name.trim()) throw new Error(`agyUsage.accounts[${i}].name must be a non-empty string`);
-    if (names.has(name)) throw new Error(`agyUsage.accounts[${i}].name "${name}" is used twice`);
-    names.add(name);
-    if (!Array.isArray(command) || command.length === 0 || !command.every(part => typeof part === 'string' && part.length > 0)) {
-      throw new Error(`agyUsage.accounts[${i}].command must be a list of non-empty strings, like ["agy", "usage", "--json"]`);
-    }
-    return { name, command: [...command] };
-  });
-  return { intervalSeconds, accounts: entries };
 }

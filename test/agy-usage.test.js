@@ -1,10 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseAgyUsage, runAgyUsage, AgyUsagePoller } from '../src/agy-usage.js';
-import { resolveAgyUsageConfig } from '../src/config.js';
+import { parseAgyUsage, runAgyUsage, AgyUsagePoller, resolveAgyUsageConfig } from '../src/agy-usage.js';
 import { renderStatus } from '../src/status-renderer.js';
-import { agyGroupRows } from '../src/dashboard.js';
-import { TUI } from '../src/tui.js';
+import { RemoteControl, createAttachSession } from '../src/tui-remote.js';
+import { fitLine, TUI } from '../src/tui.js';
 
 // `agy usage --json` from agy 1.5.30, as printed.
 const FIXTURE = "{\"conversation_id\":\"\",\"status\":\"SUCCESS\",\"response\":\"Gemini Models\\tWeekly Limit Remaining\\t50%\\t2026-12-17T18:54:23Z\\nGemini Models\\tFive Hour Limit Remaining\\t95%\\t2026-12-14T20:18:38Z\\nClaude and GPT models\\tWeekly Limit Remaining\\t100%\\t\\nClaude and GPT models\\tFive Hour Limit Remaining\\t100%\\t\\n\",\"duration_seconds\":0,\"num_turns\":0,\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"thinking_tokens\":0,\"cache_read_tokens\":0,\"total_tokens\":0},\"command\":{\"name\":\"usage\",\"data\":{\"description\":\"Within each group, models share a weekly limit and a 5-hour limit. Quota is consumed proportionally to the cost of the tokens. Thus, limits will last longer with shorter tasks or using more cost-effective models. The 5-hour limit smooths out aggregate demand to fairly distribute global capacity across all users, while your weekly limit is tied directly to your individual tier.\",\"groups\":[{\"name\":\"Gemini Models\",\"description\":\"Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon)\",\"buckets\":[{\"id\":\"gemini-weekly\",\"name\":\"Weekly Limit Remaining\",\"description\":\"You have used some of your weekly limit, it will fully refresh in 3 days, 1 hour.\",\"window\":\"weekly\",\"remaining_fraction\":0.49962761998176575,\"reset_time\":\"2026-12-17T18:54:23Z\"},{\"id\":\"gemini-5h\",\"name\":\"Five Hour Limit Remaining\",\"description\":\"You have used some of your 5-hour limit, it will fully refresh in 3 hours, 22 minutes.\",\"window\":\"5h\",\"remaining_fraction\":0.9539399743080139,\"reset_time\":\"2026-12-14T20:18:38Z\"}]},{\"name\":\"Claude and GPT models\",\"description\":\"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5\",\"buckets\":[{\"id\":\"3p-weekly\",\"name\":\"Weekly Limit Remaining\",\"window\":\"weekly\",\"remaining_fraction\":1},{\"id\":\"3p-5h\",\"name\":\"Five Hour Limit Remaining\",\"window\":\"5h\",\"remaining_fraction\":1}]}]}}}";
@@ -40,13 +39,19 @@ test('parseAgyUsage throws on an error status and on garbage', () => {
   assert.throws(() => parseAgyUsage(JSON.stringify({ status: 'SUCCESS' })), /no quota groups/);
 });
 
-/** An execFile stand-in that records its call and answers with `answer`. */
-function fakeExecFile(/** @type {any} */ err, stdout = '') {
+test('parseAgyUsage rejects success without a usable quota bucket', () => {
+  for (const groups of [[], [{ name: 'Gemini Models', buckets: [{ window: '5h', remaining: 0.1 }] }]]) {
+    assert.throws(() => parseAgyUsage({ status: 'SUCCESS', command: { data: { groups } } }), /no usable quota buckets/);
+  }
+});
+
+/** An execFile stand-in that records its call and passes the callback's three arguments. */
+function fakeExecFile(/** @type {any} */ err, stdout = '', stderr = '') {
   /** @type {any[]} */
   const calls = [];
   const impl = (/** @type {string} */ file, /** @type {string[]} */ args, /** @type {any} */ opts, /** @type {Function} */ cb) => {
     calls.push({ file, args, opts });
-    void Promise.resolve().then(() => cb(err, stdout, err?.stderr ?? ''));
+    void Promise.resolve().then(() => cb(err, stdout, stderr));
   };
   return { impl, calls };
 }
@@ -62,8 +67,8 @@ test('runAgyUsage runs the entry\'s argv with no shell and parses the output', a
 });
 
 test('runAgyUsage throws a clear error on a non-zero exit', async () => {
-  const err = Object.assign(new Error('Command failed'), { code: 2, stderr: 'not signed in\n' });
-  const { impl } = fakeExecFile(err);
+  const err = Object.assign(new Error('Command failed'), { code: 2 });
+  const { impl } = fakeExecFile(err, '', 'not signed in\n');
   await assert.rejects(runAgyUsage({ name: 'agy', command: ['agy', 'usage', '--json'] }, { execFileImpl: impl }), /agy exited with code 2: not signed in/);
 });
 
@@ -98,6 +103,12 @@ test('resolveAgyUsageConfig: a full block', () => {
   });
 });
 
+test('resolveAgyUsageConfig accepts at most seven days between polls', () => {
+  const sevenDays = 7 * 24 * 60 * 60;
+  assert.equal(resolveAgyUsageConfig({ intervalSeconds: sevenDays }).intervalSeconds, sevenDays);
+  assert.throws(() => resolveAgyUsageConfig({ intervalSeconds: sevenDays + 1 }), /intervalSeconds/);
+});
+
 test('resolveAgyUsageConfig: bad values throw with the key named', () => {
   assert.throws(() => resolveAgyUsageConfig({ intervalSeconds: 59 }), /intervalSeconds/);
   assert.throws(() => resolveAgyUsageConfig({ intervalSeconds: '300' }), /intervalSeconds/);
@@ -112,7 +123,7 @@ test('resolveAgyUsageConfig: bad values throw with the key named', () => {
 test('the poller keeps the last good reading on a failed poll and records the error', async () => {
   const good = parseAgyUsage(FIXTURE);
   /** @type {Array<() => Promise<any>>} */
-  const answers = [async () => good, async () => { throw new Error('agy exited with code 1'); }];
+  const answers = [async () => good, async () => parseAgyUsage({ status: 'SUCCESS', command: { data: { groups: [] } } })];
   let clock = 1000;
   const poller = new AgyUsagePoller(
     { intervalSeconds: 300, accounts: [{ name: 'personal', command: ['agy', 'usage', '--json'] }] },
@@ -124,7 +135,7 @@ test('the poller keeps the last good reading on a failed poll and records the er
     clock = 2000;
     await poller.poll();
     const [entry] = poller.status();
-    assert.equal(entry.lastError, 'agy exited with code 1');
+    assert.match(entry.lastError, /no usable quota buckets/);
     assert.equal(entry.readAt, 1000);
     assert.deepEqual(entry.groups, good.groups);
   } finally {
@@ -157,6 +168,64 @@ test('the poller reads entries one after the other, in order', async () => {
   }
 });
 
+test('a reload aborts entry A and never runs the old command for entry B', async t => {
+  const entryA = { name: 'A', command: ['a'] };
+  const settings = command => ({ intervalSeconds: 300, accounts: [entryA, { name: 'B', command: [command] }] });
+  const seen = [];
+  const good = parseAgyUsage(FIXTURE);
+  let finishOld, oldSignal, beforeFresh;
+  const old = new Promise(resolve => { finishOld = resolve; });
+  const poller = new AgyUsagePoller(settings('b-old'), {
+    now: () => 1000,
+    run: async (entry, { signal }) => {
+      seen.push(entry.command[0]);
+      if (seen.length === 1) { oldSignal = signal; return old; }
+      if (seen.length === 2) beforeFresh = poller.status();
+      return good;
+    },
+  });
+  t.after(() => { poller.stop(); finishOld(good); });
+  const first = poller.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(seen, ['a']);
+  poller.configure(settings('b-new'));
+  assert.equal(oldSignal.aborted, true);
+  // Simulate a command that still returns a reading after cancellation.
+  finishOld(good);
+  await first;
+  assert.deepEqual(seen, ['a', 'a', 'b-new']);
+  assert.deepEqual(beforeFresh, ['A', 'B'].map(name => ({ name, readAt: null, lastError: null, groups: [] })));
+  assert.deepEqual(poller.status()[1], { name: 'B', readAt: 1000, lastError: null, groups: good.groups });
+});
+
+test('stop and restart do not lose the in-flight controller or store an abort as an error', async t => {
+  const signals = [];
+  const good = parseAgyUsage(FIXTURE);
+  let rejectOld, beforeRestart;
+  const old = new Promise((resolve, reject) => { rejectOld = reject; });
+  const poller = new AgyUsagePoller(resolveAgyUsageConfig({}), {
+    run: async (_entry, { signal }) => {
+      signals.push(signal);
+      if (signals.length === 1) return old;
+      beforeRestart = poller.status()[0];
+      return good;
+    },
+  });
+  t.after(() => { poller.stop(); rejectOld(new Error('aborted')); });
+  const first = poller.start();
+  await new Promise(resolve => setImmediate(resolve));
+  void poller.start(); // A second start must not replace the live controller.
+  poller.stop();
+  const restarted = poller.start();
+  assert.equal(signals[0].aborted, true);
+  rejectOld(new Error('aborted'));
+  await Promise.all([first, restarted]);
+  assert.deepEqual(beforeRestart, { name: 'agy', readAt: null, lastError: null, groups: [] });
+  assert.equal(signals.length, 2);
+  assert.equal(signals[1].aborted, false);
+  assert.deepEqual(poller.status()[0].groups, good.groups);
+});
+
 test('renderStatus lists the readings in a watch-only section', () => {
   const now = Date.parse('2026-12-14T17:00:00Z');
   const { groups } = parseAgyUsage(FIXTURE);
@@ -168,24 +237,42 @@ test('renderStatus lists the readings in a watch-only section', () => {
   assert.match(out, /7d .* 50% reset 3d1h/);
 });
 
-test('agyGroupRows draws the windows a group reports', () => {
-  const [gemini] = parseAgyUsage(FIXTURE).groups;
-  assert.deepEqual(agyGroupRows(gemini).map(r => [r.label, r.resetAt]), [
-    ['5h', Date.parse('2026-12-14T20:18:38Z')],
-    ['7d', Date.parse('2026-12-17T18:54:23Z')],
-  ]);
-  assert.deepEqual(agyGroupRows({ name: 'x', fiveHour: null, weekly: { utilization: 0, resetAt: null } }), [{ label: '7d', utilization: 0, resetAt: null }]);
-});
+const plain = (/** @type {string} */ line) => line.replace(/\x1b\[[0-9;]*m/g, '');
 
-test('the TUI draws one watch-only row per group, with the error of a failed read', () => {
+test('the TUI keeps the full percentage and one visible error per entry at 80 columns', () => {
+  const now = Date.parse('2026-12-14T17:00:00Z');
   const { groups } = parseAgyUsage(FIXTURE);
+  groups[0].weekly = { utilization: 1, resetAt: now + (23 * 60 + 45) * 60_000 };
   const tui = new TUI({
     accountManager: /** @type {any} */ ({ accounts: [] }), config: {}, saveConfig: async () => {}, syncAccounts: async () => {}, onQuit: () => {},
-    agyUsage: () => [{ name: 'personal', readAt: Date.now(), lastError: 'agy exited with code 1', groups }],
+    resetNow: () => now,
+    agyUsage: () => [{ name: 'personal', readAt: now, lastError: 'agy exited with code 1', groups }],
   });
-  const lines = tui._watchOnlyLines(120).map(l => l.replace(/\x1b\[[0-9;]*m/g, ''));
+  const lines = tui._watchOnlyLines(80).map(l => plain(fitLine(l, 80)));
   assert.match(lines[1], /Watch-only · Antigravity \(agy\)/);
-  assert.match(lines[2], /^ personal · Gemini Models\s+5h .*%.* 7d .*50%/);
-  assert.match(lines[2], /⚠ agy exited with code 1/);
+  assert.match(lines[2], /^ personal · Gemini Models\s+5h .*%.* 7d .*100% · 23h45m/);
   assert.match(lines[3], /^ personal · Claude and GPT models\s+5h\s+0%\s+7d\s+0%/);
+  assert.match(lines[4], /^  ⚠ agy exited with code 1 · read /);
+  assert.equal(lines.filter(l => l.includes('⚠')).length, 1);
+});
+
+test('hostile status data is cleaned before the attach TUI and status renderer draw it', () => {
+  const { am, tui } = createAttachSession({ control: new RemoteControl({ port: 1 }), config: {}, onQuit: () => {} });
+  const status = { accounts: [], agyUsage: ['skip me', {
+    readAt: 1e20, lastError: 'bad\x1b[2J\nreading',
+    groups: [null, { fiveHour: { utilization: 3, resetAt: 1e20 }, weekly: { utilization: -1, resetAt: 'bad date' } }],
+  }] };
+  am.applyStatus(status);
+  assert.deepEqual(am.agyUsage, [{ name: '?', readAt: null, lastError: 'bad reading', groups: [{
+    name: '?', fiveHour: { utilization: 1, resetAt: null }, weekly: { utilization: 0, resetAt: null },
+  }] }]);
+  const lines = tui._watchOnlyLines(80).map(plain);
+  assert.match(lines[2], /^ \? · \?\s+5h\s+100%\s+7d\s+0%/);
+  assert.match(lines[3], /^  ⚠ bad reading$/);
+  const out = renderStatus(status, { color: false });
+  assert.match(out, /\n\?\n  ⚠ bad reading\n  \?\n    5h .* 100%\n    7d .* 0%$/);
+  const nonArray = { accounts: [], agyUsage: {} };
+  am.applyStatus(nonArray);
+  assert.deepEqual(tui._watchOnlyLines(80), []);
+  assert.doesNotMatch(renderStatus(nonArray, { color: false }), /Watch-only/);
 });

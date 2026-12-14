@@ -217,8 +217,6 @@ export function truncate(s, w) {
 // Quota bar width bounds: narrow enough that a `2d14h` label still fits, wide
 // enough that a very wide terminal doesn't turn the row into one long bar.
 const BAR_MIN = 5;
-// The watch-only rows' bars: wide enough for `50% · 3d1h`, percentage and countdown both.
-const WATCH_BAR_W = 12;
 const BAR_MAX = 20;
 
 // Floor for the account name column. It grows past this toward the longest name
@@ -641,10 +639,16 @@ const BAR_RED = { bg: '41', fg: '97' };
  * to measure — no window at all (API-key token/request bars, whose reset
  * cadence is unknown), or a window whose reset has passed, which says nothing
  * about the fill still being reported against it.
+ *
+ * @param {number} ratio
+ * @param {number|null|undefined} resetTs
+ * @param {number|null|undefined} windowMs
+ * @param {number|null|undefined} threshold
+ * @param {number} now
  */
-function barColor(ratio, resetTs, windowMs, threshold) {
+function barColor(ratio, resetTs, windowMs, threshold, now) {
   if (threshold != null && ratio >= threshold) return BAR_RED;
-  const remaining = resetTs ? resetTs - Date.now() : 0;
+  const remaining = resetTs ? resetTs - now : 0;
   if (windowMs && remaining > 0) {
     const elapsed = Math.max(0, windowMs - remaining);
     const timePct = (elapsed / windowMs) * 100;
@@ -667,8 +671,8 @@ function barColor(ratio, resetTs, windowMs, threshold) {
  * `quotaBarPercent`, off unless set); with no countdown the percentage is the
  * label either way.
  */
-export function bar(ratio, w = 10, resetTs, windowMs, threshold, showPct = true) {
-  const rst = formatReset(resetTs);
+export function bar(ratio, w = 10, resetTs, windowMs, threshold, showPct = true, now = Date.now()) {
+  const rst = formatReset(resetTs, now);
 
   if (ratio == null || isNaN(ratio)) {
     // No data — dim background, show label or dash
@@ -682,7 +686,7 @@ export function bar(ratio, w = 10, resetTs, windowMs, threshold, showPct = true)
 
   ratio = Math.max(0, Math.min(1, ratio));
   const f = Math.round(ratio * w);
-  const { bg, fg } = barColor(ratio, resetTs, windowMs, threshold);
+  const { bg, fg } = barColor(ratio, resetTs, windowMs, threshold, now);
 
   // Both fields when the bar is wide enough to hold them, `97% · 2h30m`, and
   // the countdown alone when it is not: the countdown is what the width budget
@@ -3038,30 +3042,36 @@ export class TUI {
    * @returns {string[]}
    */
   _watchOnlyLines(W) {
-    const list = this.agyUsage ? this.agyUsage() : /** @type {any} */ (this.am).agyUsage;
-    if (!Array.isArray(list) || !list.length) return [];
-    const now = Date.now();
-    /** @param {any} w */
-    const ratio = w => (typeof w?.utilization === 'number' ? w.utilization : null);
-    /** @param {any} w */
-    const resetOf = w => (typeof w?.resetAt === 'number' ? w.resetAt : null);
-    const rows = list.flatMap((/** @type {any} */ r) => {
-      const name = safeLine(r?.name, 32) || '?';
-      const groups = Array.isArray(r?.groups) ? r.groups : [];
-      const err = r?.lastError ? safeLine(r.lastError, 120) : '';
-      const asOf = typeof r?.readAt === 'number' ? ` · read ${resetLocalTime(r.readAt, now)}` : '';
-      const mark = err ? `  ${yellow(`⚠ ${err}`)}${dim(asOf)}` : '';
-      if (!groups.length) return [{ label: name, cells: err ? '' : dim('reading…'), mark }];
-      return groups.map((/** @type {any} */ g) => {
-        const weeklyReset = resetOf(g?.weekly);
-        const cells = `5h ${bar(ratio(g?.fiveHour), WATCH_BAR_W, resetOf(g?.fiveHour), FIVE_HOUR_MS, null)}  7d ${bar(ratio(g?.weekly), WATCH_BAR_W, weeklyReset, SEVEN_DAY_MS, null)}`
-          + (weeklyReset && weeklyReset > now ? dim(`  resets ${resetLocalTime(weeklyReset, now, true)}`) : '');
-        return { label: `${name} · ${safeLine(g?.name, 40) || '?'}`, cells, mark };
-      });
-    });
-    const labelW = Math.min(36, Math.max(...rows.map(r => vw(r.label))));
-    return ['', paneTitle('Watch-only · Antigravity (agy)', W),
-      ...rows.map(r => ` ${rpad(truncate(r.label, labelW), labelW)}  ${r.cells}${r.mark}`)];
+    const list = this.agyUsage?.() ?? [];
+    if (!list.length) return [];
+    const now = this.resetNow();
+    const label = (/** @type {string} */ entry, /** @type {string} */ group) => `${entry} · ${group}`;
+    let longest = 0;
+    for (const r of list) {
+      longest = Math.max(longest, vw(r.name));
+      for (const g of r.groups) longest = Math.max(longest, vw(label(r.name, g.name)));
+    }
+    const fixed = '   5h   7d '.length; // Indent, labels and gaps.
+    const labelW = Math.min(36, longest, Math.max(1, W - fixed - 2 * BAR_MIN));
+    const barW = Math.max(1, Math.min(BAR_MAX, Math.floor((W - fixed - labelW) / 2)));
+    const column = (/** @type {string} */ text) => ` ${rpad(truncate(text, labelW), labelW)}`;
+    const lines = ['', paneTitle('Watch-only · Antigravity (agy)', W)];
+    for (const r of list) {
+      if (!r.groups.length) lines.push(`${column(r.name)}${r.lastError ? '' : `  ${dim('reading…')}`}`);
+      for (const g of r.groups) {
+        const weeklyReset = g.weekly?.resetAt;
+        const five = bar(g.fiveHour?.utilization ?? null, barW, g.fiveHour?.resetAt, FIVE_HOUR_MS, null, true, now);
+        const week = bar(g.weekly?.utilization ?? null, barW, weeklyReset, SEVEN_DAY_MS, null, true, now);
+        const row = `${column(label(r.name, g.name))}  5h ${five}  7d ${week}`;
+        const reset = weeklyReset != null && weeklyReset > now ? `  resets ${resetLocalTime(weeklyReset, now, true)}` : '';
+        lines.push(reset && vw(row) + vw(reset) <= W ? row + dim(reset) : row);
+      }
+      if (r.lastError) {
+        const asOf = r.readAt == null ? '' : ` · read ${resetLocalTime(r.readAt, now)}`;
+        lines.push(`  ${yellow(`⚠ ${r.lastError}`)}${dim(asOf)}`);
+      }
+    }
+    return lines;
   }
 
   /**

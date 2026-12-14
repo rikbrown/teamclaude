@@ -100,36 +100,31 @@ export function scopedWeeklyRows(quota) {
 // alone. A window past its reset is left out — the reading predates the reset,
 // so its fraction no longer describes anything. `text` is what is left to say
 // when no bar can be drawn: a balance has no fraction to fill a bar with.
+/**
+ * @param {Record<string, { utilization?: number|null, resetAt?: number|null }|null>} windows
+ * @param {Array<{ key: string, label: string }>} columns
+ * @param {number} [now] omit to show the last reading even after a reset
+ */
+function windowRows(windows, columns, now) {
+  /** @type {Array<{ label: string, utilization: number, resetAt: number|null }>} */
+  var rows = [];
+  columns.forEach(function (d) {
+    var win = windows[d.key];
+    if (win?.utilization == null) return;
+    if (now != null && win.resetAt != null && win.resetAt <= now) return;
+    rows.push({ label: d.label, utilization: win.utilization, resetAt: win.resetAt ?? null });
+  });
+  return rows;
+}
+
 /** @param {any} backend @param {number} [now] */
 export function backendQuotaRows(backend, now) {
   var b = backend || {};
-  var at = now == null ? Date.now() : now;
-  var w = b.windows || {};
-  var rows = [];
-  [{ key: 'fiveHour', label: 'Session' }, { key: 'weekly', label: 'Weekly' }, { key: 'monthly', label: 'Monthly' }].forEach(function (d) {
-    var win = w[d.key];
-    if (!win || win.utilization == null) return;
-    if (win.resetAt != null && win.resetAt <= at) return;
-    rows.push({ label: d.label, utilization: win.utilization, resetAt: win.resetAt == null ? null : win.resetAt });
-  });
+  var rows = windowRows(b.windows || {}, [
+    { key: 'fiveHour', label: 'Session' }, { key: 'weekly', label: 'Weekly' }, { key: 'monthly', label: 'Monthly' },
+  ], now == null ? Date.now() : now);
   if (!rows.length && b.utilization != null) rows.push({ label: b.label || 'Quota', utilization: b.utilization, resetAt: null });
   return { rows: rows, text: !rows.length && b.text ? (b.label || 'Quota') + ': ' + b.text : null };
-}
-
-// The bars one watch-only Antigravity group draws (agy-usage.js): its 5-hour
-// and weekly windows, whichever it reports. A window with no reset time has
-// not started, and draws no countdown.
-/** @param {any} group */
-export function agyGroupRows(group) {
-  var g = group || {};
-  /** @type {Array<{ label: string, utilization: number, resetAt: number|null }>} */
-  var rows = [];
-  [{ key: 'fiveHour', label: '5h' }, { key: 'weekly', label: '7d' }].forEach(function (d) {
-    var w = g[d.key];
-    if (!w || typeof w.utilization !== 'number') return;
-    rows.push({ label: d.label, utilization: w.utilization, resetAt: typeof w.resetAt === 'number' ? w.resetAt : null });
-  });
-  return rows;
 }
 
 // What an account has spent, cache included. `totalInputTokens` counts uncached
@@ -1088,8 +1083,8 @@ export const CARD_NOTE_MAX_AGE_MS = 60 * 1000;
 const SHARED_HELPERS = [
   scopedWeeklyRows, accountTokens, modelLabel, recentModelLabels, providerLabel, accountGroups, thresholdBadgeText, accountBadges, sessionRows, sessionPinsText, filterSessionRows, sortRows, uniqSorted,
   switchRequest, switchOutcome, accountControlRequest, accountControlOutcome, thresholdRequest, thresholdPercentText, thresholdOutcome, routeRows, problems, usageFor,
-  outsideSpendText, forecastText, fleetForecastText, showSessionRow, showWeeklyRow, callerCan, callerNotice, cardNoteKey, cardNoteFor, backendQuotaRows,
-  creditText, heldResetKinds, heldResetCredits, agyGroupRows,
+  outsideSpendText, forecastText, fleetForecastText, showSessionRow, showWeeklyRow, callerCan, callerNotice, cardNoteKey, cardNoteFor, windowRows, backendQuotaRows,
+  creditText, heldResetKinds, heldResetCredits,
   loginOffered, loginRequest, signInUrl, loginFinishOutcome,
   resetOffered, resetRequest, resetClearsText, resetGrantRows, resetDefaultGrant, resetSummaryLines, resetConfirmLines, resetRedeemOutcome,
 ].map(fn => fn.toString()).join('\n\n');
@@ -1409,26 +1404,27 @@ ${SHARED_HELPERS}
     return row;
   }
 
-  // The watch-only Antigravity readings (config.agyUsage): read-only cards with
-  // no controls, since these are not accounts and nothing routes to them.
+  // The watch-only Antigravity readings from the poller’s sanitized status.
+  // No controls: these are not accounts and nothing routes to them.
   function renderWatch(list) {
     var wrap = document.getElementById('watchWrap');
     var box = document.getElementById('watch');
     box.textContent = '';
-    var items = Array.isArray(list) ? list : [];
-    wrap.style.display = items.length ? '' : 'none';
-    items.forEach(function (r) {
+    wrap.style.display = list.length ? '' : 'none';
+    list.forEach(function (r) {
       var card = el('div', 'card');
       var head = el('div', 'row');
-      head.appendChild(el('span', 'name', String(r && r.name || '?')));
+      head.appendChild(el('span', 'name', r.name));
       head.appendChild(el('span', 'badge meta', 'watch-only'));
-      var read = r && r.readAt != null ? fmtAgo(r.readAt) : '';
+      var read = r.readAt != null ? fmtAgo(r.readAt) : '';
       if (read) head.appendChild(el('span', 'tag', 'read ' + read));
       card.appendChild(head);
-      if (r && r.lastError) card.appendChild(el('div', 'blocked', '\u26a0 ' + r.lastError + (read ? ' (showing the last good reading)' : '')));
-      (Array.isArray(r && r.groups) ? r.groups : []).forEach(function (g) {
-        card.appendChild(el('div', 'usage', String(g && g.name || '?')));
-        agyGroupRows(g).forEach(function (row) { card.appendChild(quotaRow(row.label, row.utilization, row.resetAt)); });
+      if (r.lastError) card.appendChild(el('div', 'blocked', '\u26a0 ' + r.lastError + (read ? ' (showing the last good reading)' : '')));
+      r.groups.forEach(function (g) {
+        card.appendChild(el('div', 'usage', g.name));
+        windowRows(g, [{ key: 'fiveHour', label: '5h' }, { key: 'weekly', label: '7d' }]).forEach(function (row) {
+          card.appendChild(quotaRow(row.label, row.utilization, row.resetAt));
+        });
       });
       box.appendChild(card);
     });
@@ -1900,7 +1896,7 @@ ${SHARED_HELPERS}
         box.appendChild(card);
       });
     });
-    renderWatch(s.agyUsage);
+    renderWatch(s.agyUsage ?? []);
     renderProblems(s);
     renderRoutes(s);
     renderClients(s.clients);

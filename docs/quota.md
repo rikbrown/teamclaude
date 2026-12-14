@@ -443,7 +443,7 @@ Google's terms do not allow Antigravity sign-in tokens to be used by other softw
 }
 ```
 
-`"agyUsage": {}` is one entry named `agy` that runs the default command every 300 seconds (the minimum is 60). Entries are read one after the other, the first time at start. `command` is an argv list run with no shell.
+`"agyUsage": {}` is one entry named `agy` that runs the default command every 300 seconds (the minimum is 60 seconds and the maximum is 7 days). Entries are read one after the other, the first time at start. `command` is an argv list run with no shell.
 
 `agy` holds one login per operating-system user, so to watch a **second Google account**, give its entry a `command` that runs `agy` where that login lives: another host over `ssh`, as above, or another local user (`["sudo", "-u", "other", "agy", "usage", "--json"]`).
 

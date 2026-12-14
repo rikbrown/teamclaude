@@ -781,6 +781,23 @@ test('the page polls status before asking for a key, so a key-exempt browser is 
   assert.equal(page.byId('app').style.display, '');
 });
 
+test('the page draws watch-only quota windows from the last reading', async () => {
+  const page = bootPage();
+  await page.answer(200, { accounts: [], agyUsage: [{
+    name: 'personal', readAt: 20, lastError: null, groups: [
+      { name: 'Gemini Models', fiveHour: { utilization: 0.25, resetAt: 30 }, weekly: { utilization: 0.5, resetAt: null } },
+      { name: 'Optional bucket', fiveHour: null, weekly: { utilization: 0, resetAt: null } },
+    ],
+  }] });
+  assert.equal(page.byId('watchWrap').style.display, '');
+  assert.equal(page.labelled('Gemini Models'), 1);
+  assert.equal(page.labelled('5h'), 1);
+  assert.equal(page.labelled('7d'), 2);
+  assert.equal(page.labelled('25%'), 1); // The reset passed, but keep the last reading.
+  assert.equal(page.labelled('50%'), 1);
+  assert.equal(page.labelled('0%'), 1);
+});
+
 for (const status of [401, 403]) {
   test(`a ${status} on the status poll brings the key prompt up and drops the stored key`, async () => {
     const page = bootPage({ storedKey: 'tc-stale' });

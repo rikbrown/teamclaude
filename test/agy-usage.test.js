@@ -118,6 +118,36 @@ test('resolveAgyUsageConfig: bad values throw with the key named', () => {
   assert.throws(() => resolveAgyUsageConfig({ accounts: [] }), /accounts/);
   assert.throws(() => resolveAgyUsageConfig({ accounts: [{ name: 'a' }, { name: 'a' }] }), /twice/);
   assert.throws(() => resolveAgyUsageConfig([]), /object/);
+  assert.throws(() => resolveAgyUsageConfig({ groups: [] }), /groups/);
+  assert.throws(() => resolveAgyUsageConfig({ groups: 'Gemini Models' }), /groups/);
+  assert.throws(() => resolveAgyUsageConfig({ groups: [' '] }), /groups/);
+});
+
+test('resolveAgyUsageConfig keeps a groups list', () => {
+  assert.deepEqual(resolveAgyUsageConfig({ groups: ['Gemini Models'] }).groups, ['Gemini Models']);
+  assert.equal('groups' in resolveAgyUsageConfig({}), false);
+});
+
+test('the poller shows only the groups agyUsage.groups names, with case ignored', async () => {
+  const poller = new AgyUsagePoller(resolveAgyUsageConfig({ groups: ['gemini models'] }), { run: async () => parseAgyUsage(FIXTURE) });
+  try {
+    await poller.start();
+    assert.deepEqual(poller.status()[0].groups.map(g => g.name), ['Gemini Models']);
+  } finally {
+    poller.stop();
+  }
+});
+
+test('the poller records an error when agyUsage.groups matches no group', async () => {
+  const poller = new AgyUsagePoller(resolveAgyUsageConfig({ groups: ['Nope'] }), { run: async () => parseAgyUsage(FIXTURE) });
+  try {
+    await poller.start();
+    const [entry] = poller.status();
+    assert.match(entry.lastError, /no quota group named Nope/);
+    assert.equal(entry.readAt, null);
+  } finally {
+    poller.stop();
+  }
 });
 
 test('the poller keeps the last good reading on a failed poll and records the error', async () => {

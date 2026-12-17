@@ -24,7 +24,7 @@ const ERROR_MAX = 200;
 /** @typedef {{ groups: AgyGroup[] }} AgyReading */
 /** @typedef {{ name: string, command: string[] }} AgyEntry */
 /** @typedef {{ name: string, readAt: number|null, lastError: string|null, groups: AgyGroup[] }} AgyStatus */
-/** @typedef {{ intervalSeconds: number, accounts: AgyEntry[] }} AgySettings */
+/** @typedef {{ intervalSeconds: number, accounts: AgyEntry[], groups?: string[] }} AgySettings */
 
 export const AGY_USAGE_DEFAULT_INTERVAL_SECONDS = 300;
 export const AGY_USAGE_MIN_INTERVAL_SECONDS = 60;
@@ -35,6 +35,7 @@ export const AGY_USAGE_MIN_INTERVAL_SECONDS = 60;
  * Throws with the reason on a value it cannot use.
  *
  *   {}  →  one entry named "agy" running `agy usage --json` every 300 s
+ *   groups: ["Gemini Models"]  →  show only the quota groups agy prints with these names
  *
  * @param {unknown} raw
  * @returns {AgySettings|null}
@@ -42,12 +43,16 @@ export const AGY_USAGE_MIN_INTERVAL_SECONDS = 60;
 export function resolveAgyUsageConfig(raw) {
   if (raw == null) return null;
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('agyUsage must be an object');
-  const { intervalSeconds = AGY_USAGE_DEFAULT_INTERVAL_SECONDS, accounts } = /** @type {Record<string, any>} */ (raw);
+  const { intervalSeconds = AGY_USAGE_DEFAULT_INTERVAL_SECONDS, accounts, groups = null } = /** @type {Record<string, any>} */ (raw);
   if (typeof intervalSeconds !== 'number' || !Number.isFinite(intervalSeconds) || intervalSeconds < AGY_USAGE_MIN_INTERVAL_SECONDS || intervalSeconds > MAX_PROBE_SECONDS) {
     throw new Error(`agyUsage.intervalSeconds must be a number of seconds from ${AGY_USAGE_MIN_INTERVAL_SECONDS} to ${MAX_PROBE_SECONDS} (7 days)`);
   }
+  if (groups !== null && (!Array.isArray(groups) || groups.length === 0 || !groups.every(g => typeof g === 'string' && g.trim()))) {
+    throw new Error('agyUsage.groups must be a non-empty list of quota group names, like ["Gemini Models"]');
+  }
+  const shown = groups ? { groups: [...groups] } : {};
   if (accounts === undefined) {
-    return { intervalSeconds, accounts: [{ name: AGY_DEFAULT_NAME, command: [...AGY_DEFAULT_COMMAND] }] };
+    return { intervalSeconds, accounts: [{ name: AGY_DEFAULT_NAME, command: [...AGY_DEFAULT_COMMAND] }], ...shown };
   }
   if (!Array.isArray(accounts) || accounts.length === 0) throw new Error('agyUsage.accounts must be a non-empty list');
   const names = new Set();
@@ -62,7 +67,7 @@ export function resolveAgyUsageConfig(raw) {
     }
     return { name, command: [...command] };
   });
-  return { intervalSeconds, accounts: entries };
+  return { intervalSeconds, accounts: entries, ...shown };
 }
 
 /** @param {unknown} value */
@@ -189,6 +194,17 @@ export function runAgyUsage(entry, { execFileImpl = execFile, timeoutMs = 30_000
 }
 
 /**
+ * The groups that `agyUsage.groups` lets through, by name with case ignored; all of them when it is unset.
+ * @param {AgyGroup[]} groups
+ * @param {string[]|undefined} names
+ */
+function shownGroups(groups, names) {
+  if (!names) return groups;
+  const wanted = new Set(names.map(n => n.trim().toLowerCase()));
+  return groups.filter(g => wanted.has(g.name.trim().toLowerCase()));
+}
+
+/**
  * Polls each entry on an interval, one at a time, and keeps the last good
  * reading. A failed poll keeps the reading it had (its `readAt` says how old it
  * is) and records the error. The timer is unref'd, so it never keeps the
@@ -279,7 +295,9 @@ export class AgyUsagePoller {
             try {
               const reading = await this._run(entry, { signal });
               if (signal.aborted) break;
-              state.groups = reading.groups;
+              const groups = shownGroups(reading.groups, this.settings.groups);
+              if (!groups.length) throw new Error(`agy printed no quota group named ${this.settings.groups?.join(', ')}`);
+              state.groups = groups;
               state.readAt = this._now();
               state.lastError = null;
             } catch (err) {

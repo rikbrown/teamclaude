@@ -457,6 +457,8 @@ Each entry shows one row per quota group (`Gemini Models`, `Claude and GPT model
  personal · Claude and GPT models  5h     0%       7d     0%
 ```
 
+To show only some groups, list their names as agy prints them in `groups`, for example `"groups": ["Gemini Models"]`. Case is ignored. A read that matches none of the names counts as a failed read.
+
 A window with no reset time has not started yet and shows no countdown. A failed read (a non-zero exit, a timeout after 30 s, a status other than `SUCCESS`, output that is not JSON) keeps the last good reading on screen and marks the entry with the error and when it was last read. The same readings are in `GET /teamclaude/status` and the MCP `get_status` tool as an `agyUsage` list (`name`, `readAt`, `lastError`, `groups`).
 
 ## Prepaid API credit

@@ -23,11 +23,11 @@ const SUMMARY_LIMIT_INSTRUCTION =
 
 const TOOL_DESCRIPTION =
   'Compacts this conversation, the same as the person typing /compact. The compaction runs after the current turn ' +
-  'ends, so end your turn immediately after the call. Use it when the context is large and the work so far can be ' +
-  'summarised. A long summary takes minutes to write, so ask for a short one. Before the call, write each fact that ' +
-  'must outlive this session to a ticket, a notes file or memory: do not keep it only in the summary. ' +
-  '`instructions` tells the summariser what to keep and what to drop. `resume` is a prompt sent to you as a new turn ' +
-  'after the compaction, so you can continue the work; leave it out to wait for the person.'
+  'ends, so after the call write one short line, such as "Compacting.", and end your turn. Use it when the context ' +
+  'is large and the work so far can be summarised. A long summary takes minutes to write, so ask for a short one. ' +
+  'Before the call, write each fact that must outlive this session to a ticket, a notes file or memory: do not keep ' +
+  'it only in the summary. `instructions` tells the summariser what to keep and what to drop. `resume` is a prompt ' +
+  'sent to you as a new turn after the compaction, so you can continue the work; leave it out to wait for the person.'
 
 const INSTRUCTIONS_DESCRIPTION =
   'What the summary must keep and drop, as typed after /compact. Keep the open tasks, decisions, identifiers and ' +
@@ -347,9 +347,11 @@ export const register: Register = on => {
       isViaCommand: false,
     }
 
+    // claude-code-proxy reads an empty Codex reply as a lost one: 11 retries, then a 503 (seen 2026-12-18).
     return {
       result:
-        'Compaction queued. It runs when this turn ends. End your turn now and start no other work.' +
+        'Compaction queued. It runs when this turn ends. Write one short line, such as "Compacting.", then end your ' +
+        'turn and start no other work.' +
         (resume === undefined ? '' : ' Your resume prompt follows the compaction as a new turn.'),
     }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'self-compact: the compaction could not be queued.' }))

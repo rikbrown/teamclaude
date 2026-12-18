@@ -41,9 +41,10 @@ You can ask for it in plain words, for example "compact yourself, keep the plan,
 ## How it works
 
 A compaction cannot start while a turn runs, and a tool call always runs inside a turn. The tool records the request
-and tells Claude to end its turn at once. When the main conversation's turn ends, the mod calls `$.session.compact`
-synchronously before the session goes idle, so the compaction starts ahead of any prompt waiting in the queue. If you
-stop the turn, the compaction does not run.
+and tells Claude to write one short line and end its turn. An empty reply would also end the turn, but
+claude-code-proxy reads an empty Codex reply as a lost one, retries it 11 times and then fails with a 503. When the
+main conversation's turn ends, the mod calls `$.session.compact` synchronously before the session goes idle, so the
+compaction starts ahead of any prompt waiting in the queue. If you stop the turn, the compaction does not run.
 
 A prompt that waits at turn end can still start first. Then `$.session.compact` fails because a turn runs, and the mod
 runs `/compact` with the same instructions. The engine runs that command when the turn ends. The mod tries it once.

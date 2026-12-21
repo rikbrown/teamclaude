@@ -37,6 +37,14 @@ test('a reply is priced per token type, the 5m and 1h cache writes apart', () =>
   assert.ok(close(got.costMinor, 10), String(got.costMinor));
 });
 
+test('Opus 5.6 is priced as published, fast mode included', () => {
+  const usage = { input_tokens: 1_000_000, output_tokens: 1_000_000, cache_read_input_tokens: 1_000_000 };
+  const standard = priceUsage('claude-opus-5-6', usage);
+  assert.ok(standard.ok && close(standard.costMinor, (4 + 20 + 0.2) * 100));
+  const fast = priceUsage('claude-opus-5-6', { ...usage, speed: 'fast' });
+  assert.ok(fast.ok && close(fast.costMinor, (8 + 40 + 0.4) * 100));
+});
+
 test('cache-creation tokens the split leaves out are priced at the 5-minute rate', () => {
   const got = priceUsage('claude-sonnet-5-5', { cache_creation_input_tokens: 1_000_000 });
   assert.ok(got.ok && close(got.costMinor, 250)); // $2.50 per MTok

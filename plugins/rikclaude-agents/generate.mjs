@@ -38,9 +38,9 @@ const AGENT_PREFIX = 'rikclaude-agents:';
 // `nesting` is one of none | brief | own.
 /** @type {{ name: string, label: string, model?: string, when: string, nesting: 'none'|'brief'|'own', byName?: boolean }[]} */
 const AGENTS = [
-  { name: 'opus-medium', label: 'Opus 5.5', model: 'claude-opus-5-5[1m]', nesting: 'brief', when: 'Settled coding. The default for research.' },
-  { name: 'opus-high', label: 'Opus 5.5', model: 'claude-opus-5-5[1m]', nesting: 'brief', when: 'Open coding. Code review. QA and browser checks. Research on how code behaves.' },
-  { name: 'opus-xhigh', label: 'Opus 5.5', model: 'claude-opus-5-5[1m]', nesting: 'brief', byName: true, when: 'Research with a wide scope. Never for coding.' },
+  { name: 'opus-medium', label: 'Opus 5.6', model: 'claude-opus-5-6[1m]', nesting: 'brief', when: 'Settled coding. The default for research.' },
+  { name: 'opus-high', label: 'Opus 5.6', model: 'claude-opus-5-6[1m]', nesting: 'brief', when: 'Open coding. Code review. QA and browser checks. Research on how code behaves.' },
+  { name: 'opus-xhigh', label: 'Opus 5.6', model: 'claude-opus-5-6[1m]', nesting: 'brief', byName: true, when: 'Research with a wide scope. Never for coding.' },
   { name: 'sonnet-high', label: 'Sonnet 5.5', model: 'claude-sonnet-5-5[1m]', nesting: 'none', when: 'Exploration. Throwaway code that is not committed.' },
   { name: 'sonnet-xhigh', label: 'Sonnet 5.5', model: 'claude-sonnet-5-5[1m]', nesting: 'none', byName: true, when: 'Exploration across many files.' },
   { name: 'fable-medium', label: 'Fable 5.2', model: 'claude-fable-5-2[1m]', nesting: 'none', byName: true, when: 'Research and technical design that need heavy reasoning. Does not code or review code.' },

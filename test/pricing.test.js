@@ -13,6 +13,11 @@ test('a dated snapshot and a context-window suffix are priced as the model they 
   assert.equal(priceFor('Claude-Opus-5-5'), PRICES['claude-opus-5-5']);
 });
 
+test('Opus 5.6 is priced as published', () => {
+  close(inputCost('claude-opus-5-6[1m]', { input_tokens: 1e6, cache_read_input_tokens: 1e6 }), 4 + 0.2);
+  close(outputPrice('claude-opus-5-6'), 20 / 1e6);
+});
+
 test('a model the table does not know costs nothing rather than a guess', () => {
   for (const model of ['gpt-6-astra', 'claude-opus-9', '', null, undefined, 42, 'toString', '__proto__']) {
     assert.equal(priceFor(/** @type {any} */ (model)), null, String(model));

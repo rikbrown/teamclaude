@@ -9,7 +9,7 @@
 // 2026-11-06. USD per million tokens, standard (global) routing, standard tier.
 // The cache columns are the page's own figures ("5m writes", "1h writes",
 // "Hits and refreshes"), not a multiplier applied here: the read multiplier is
-// 0.1x on most models but 0.05x on Opus 5.6, Opus 5.5 and Sonnet 5.5 and 0.025x on
+// 0.1x on most models but 0.05x on Opus and Sonnet 5.5 and 5.6 and 0.025x on
 // Fable 5.1 and Mythos 5.1, so deriving it would be one more thing to get wrong.
 //
 // A model missing from this table is never priced as zero or guessed from a
@@ -26,6 +26,7 @@ const PRICES = {
   'claude-fable-5-1': { input: 10, output: 50, cacheWrite5m: 12.5, cacheWrite1h: 20, cacheRead: 0.25 },
   'claude-opus-5-6': { input: 4, output: 20, cacheWrite5m: 5, cacheWrite1h: 8, cacheRead: 0.2, fast: { input: 8, output: 40 } },
   'claude-opus-5-5': { input: 4, output: 20, cacheWrite5m: 5, cacheWrite1h: 8, cacheRead: 0.2, fast: { input: 8, output: 40 } },
+  'claude-sonnet-5-6': { input: 2, output: 10, cacheWrite5m: 2.5, cacheWrite1h: 4, cacheRead: 0.1 },
   'claude-sonnet-5-5': { input: 2, output: 10, cacheWrite5m: 2.5, cacheWrite1h: 4, cacheRead: 0.1 },
   // Priced by prompt length: a prompt over 100,000 tokens (input, cache reads
   // and cache writes together) pays the second row for the whole request.

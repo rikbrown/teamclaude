@@ -5,7 +5,7 @@ plus the routing policy that goes with them. Install it and a session can say "d
 `rikclaude-agents:gpt-6.3-astra-high`" and get exactly that model at exactly that effort, every
 time.
 
-The models it names are the ones a TeamClaude fleet serves — `claude-fable-5-2[1m]`, `claude-opus-5-6[1m]`, `claude-sonnet-5-5[1m]` and `claude-haiku-5-5[1m]` for Claude,
+The models it names are the ones a TeamClaude fleet serves — `claude-fable-5-2[1m]`, `claude-opus-5-6[1m]`, `claude-sonnet-5-6[1m]` and `claude-haiku-5-5[1m]` for Claude,
 `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6-luna` and `gpt-6.1-terra` through the [Codex sidecar](openai.md). On a plain Claude Code
 install, with no fleet behind it, the GPT agents resolve to model ids nothing can answer.
 
@@ -66,7 +66,7 @@ Each description names its role. The roster includes these model and effort pair
 | Model | Agents |
 | --- | --- |
 | `claude-opus-5-6[1m]` | `opus-medium`, `opus-high`, `opus-xhigh` |
-| `claude-sonnet-5-5[1m]` | `sonnet-high`, `sonnet-xhigh` |
+| `claude-sonnet-5-6[1m]` | `sonnet-high`, `sonnet-xhigh` |
 | `claude-fable-5-2[1m]` | `fable-medium`, `fable-high`, `fable-xhigh` |
 | `gpt-6.3-astra` | `gpt-6.3-astra-medium`, `gpt-6.3-astra-high` |
 | `claude-haiku-5-5[1m]` | `haiku-medium` |

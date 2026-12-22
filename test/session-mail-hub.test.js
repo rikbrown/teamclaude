@@ -102,6 +102,8 @@ test('a message waits 7 days from the time it was sent', () => withHub(async ({ 
   assert.deepEqual(await names(), ['laptop/bob [bbbbbbbb]']);
   assert.deepEqual(texts(await poll('laptop', BOB, 'bob')), ['late']);
   clock.now += 8 * DAY;
+  assert.deepEqual(texts(await poll('laptop', BOB, 'bob')), []);
+  clock.now += 8 * DAY;
   assert.deepEqual(await names(), []);
 }));
 
@@ -136,7 +138,7 @@ test('a new process that resumes a session gets the mail that waits for it', () 
   assert.deepEqual(texts(await poll('laptop', CAROL, 'bob', { listener: ALICE })), ['for later']);
 }));
 
-test('of two processes on one session, one gets the mail, and the other takes over when that one is gone', () => withHub(async ({ poll, send }) => {
+test('of two processes on one session, one gets the mail, and the other takes over when that one is gone', () => withHub(async ({ poll, send, names, clock }) => {
   await poll('laptop', BOB, 'bob', { listener: ALICE });
   await poll('laptop', BOB, 'bob', { listener: CAROL });
   await send('desk', 'laptop/bob [bbbbbbbb]', 'once');
@@ -149,6 +151,9 @@ test('of two processes on one session, one gets the mail, and the other takes ov
   connection.abort();
   await assert.rejects(held);
   await pause();
+  assert.deepEqual(texts(await poll('laptop', BOB, 'bob', { listener: CAROL })), [], 'a cut connection is not the end of a process');
+  assert.deepEqual(await names(), ['laptop/bob [bbbbbbbb]']);
+  clock.now += 2 * 60 * 1000;
   assert.deepEqual(texts(await poll('laptop', BOB, 'bob', { listener: CAROL })), ['once']);
 }));
 
@@ -196,7 +201,9 @@ test('a malformed request is refused, and does not disturb the others', () => wi
   for (const body of ['', '{', 'null', '[]', JSON.stringify({ session: 12345678, listener: 12345678 }), JSON.stringify({ session: BOB })]) {
     assert.equal((await call('desk', 'poll', body)).status, 400);
   }
-  assert.equal((await poll('desk', ALICE, null, { entered: 7, holding: { a: 1 } })).status, 200);
+  const lost = await call('desk', 'send', new URLSearchParams({ to: 'nowhere/x', text: 'x', session: CAROL, listener: CAROL }));
+  assert.equal(lost.code, 'unknown-machine');
+  assert.equal((await poll('desk', ALICE, { toString: null }, { entered: 7, holding: { a: 1 } })).status, 200);
   assert.equal((await call('desk', 'send', 'x'.repeat(3 * 1024 * 1024)).catch(() => ({ status: 413 }))).status, 413);
   assert.deepEqual(await names(), ['desk/unnamed [aaaaaaaa]', 'laptop/bob [bbbbbbbb]']);
 }));

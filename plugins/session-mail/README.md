@@ -153,7 +153,9 @@ message entered its conversation. `SESSION_MAIL_HUB_DIR` and `SESSION_MAIL_CONFI
 - If Claude Code refuses the prompt, for example because another hook blocks it, the mod keeps the mail, tries again, and
   shows a line in the status bar after three refusals.
 - When two Claude Code processes have the same session open, only one of them gets each message. When one of them ends, the
-  other takes over the mail that waited for it.
+  other takes over the mail that waited for it. After a kill, that takes up to 2.5 minutes, also when you resume a killed
+  session.
+- Mail that has not entered yet when you use `/clear` or `/resume` enters the session that follows in the same window.
 - Only interactive sessions receive mail. A `claude -p` run can send.
 - After `/clear`, `/resume` or `/rename`, the other machines see the new name up to 50 seconds later. Mail to the old name
   still arrives until then.
@@ -162,5 +164,5 @@ message entered its conversation. `SESSION_MAIL_HUB_DIR` and `SESSION_MAIL_CONFI
 - The list leaves out an away session when its machine has another session online, because it has probably ended. Mail
   to its full address still waits for it, for example until `claude --resume`.
 - A message to a session on the same machine uses Claude Code's own messaging, unless you give the full address with the
-  machine name. A local session whose own name looks like an address, such as `feature/login`, goes before the hub.
+  machine name. The hub gets each address that starts with the name of one of its machines, and nothing else.
 - `notify_when_idle` is not supported for a session on another machine.

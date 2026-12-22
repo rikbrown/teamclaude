@@ -21,15 +21,15 @@ setting() {
 
 # The token goes to curl on a file descriptor, because other users can read a process's arguments.
 call() {
-  local hub="$1" token="$2"
-  shift 2
+  local token="$1"
+  shift
   curl --silent --show-error --max-time 20 --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$@"
 }
 
 # Prints the hub's answer. The status comes last, because older curl versions have no --fail-with-body.
 request() {
   local output
-  output="$(call "$hub" "$token" --header 'Accept: text/plain' --write-out '\n%{http_code}' "$@")" || return 1
+  output="$(call "$token" --header 'Accept: text/plain' --write-out '\n%{http_code}' "$@")" || return 1
   if [[ "${output##*$'\n'}" != 200 ]]; then
     echo "session-mail: ${output%$'\n'*}" >&2
     return 1

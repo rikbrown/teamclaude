@@ -20,7 +20,7 @@ const sha256 = text => createHash('sha256').update(text).digest('hex')
 const isId = value => typeof value === 'string' && /^[0-9a-f-]{8,64}$/i.test(value)
 const setOf = value => new Set(Array.isArray(value) ? value : [])
 // Names stand in the frame of a message and in lists, so they have no line break, quote or tag.
-const clean = text => String(text ?? '').replace(/[\s\p{C}<>"]+/gu, ' ').trim()
+const clean = text => (typeof text === 'string' ? text : '').replace(/[\s\p{C}<>"]+/gu, ' ').trim()
 const nameOf = text => clean(text).slice(0, 200).trim() || 'unnamed'
 const refOf = session => session.id.slice(0, 8)
 const addressOf = session => `${session.machine}/${session.name} [${refOf(session)}]`
@@ -53,7 +53,7 @@ export function machineStore(dir) {
   const all = () => readJson(path, {})
 
   return {
-    has: machine => Object.hasOwn(all(), machine),
+    names: () => Object.keys(all()),
     ofToken: token => {
       const hash = sha256(token)
 
@@ -84,19 +84,21 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
   const polls = new Map()
 
   const save = () => writeJson(statePath, Object.fromEntries(sessions))
-  const isOnline = session => now() - session.lastSeenAt < ONLINE_MS
+  const isRecent = session => now() - session.lastSeenAt < ONLINE_MS
+  const isOnline = session => isRecent(session) && !session.isCut
   const keyOf = (machine, listener) => `${machine}:${listener}`
 
   // A listener is one Claude Code process, and it has one mailbox. After /clear it goes on under a new session ID.
-  // A process that resumes a session takes over the mail of the process that had it before, once that one is gone.
+  // A process that resumes a session takes over the mail of the process that had it before, once that one is gone. A cut
+  // connection alone does not show that: a live process is back within seconds.
   function register({ machine, listener, id, name }) {
     const key = keyOf(machine, listener)
     const session = sessions.get(key) ?? { machine, listener, mail: [] }
     let isChanged = session.id !== id || session.name !== name
-    Object.assign(session, { id, name, lastSeenAt: now() })
+    Object.assign(session, { id, name, lastSeenAt: now(), isCut: false })
     sessions.set(key, session)
     for (const [otherKey, other] of sessions) {
-      if (other !== session && other.machine === machine && other.id === id && !isOnline(other)) {
+      if (other !== session && other.machine === machine && other.id === id && !isRecent(other)) {
         session.mail = [...other.mail, ...session.mail].sort((a, b) => a.at.localeCompare(b.at))
         sessions.delete(otherKey)
         isChanged = true
@@ -104,10 +106,6 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
     }
 
     return { session, isChanged }
-  }
-
-  function markAway(session) {
-    session.lastSeenAt = Math.min(session.lastSeenAt, now() - ONLINE_MS)
   }
 
   function prune() {
@@ -147,7 +145,7 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
     if (first && choice.every(session => session.id === first.id)) {
       return { session: first }
     }
-    const listed = (choice.length > 1 ? choice : here).map(session => `  ${addressOf(session)}`)
+    const listed = [...new Set((choice.length > 1 ? choice : here).map(session => `  ${addressOf(session)}`))]
 
     return choice.length > 1
       ? { code: 'ambiguous', reason: `Several sessions on ${machine} have that name. Use one of:\n${listed.join('\n')}` }
@@ -158,18 +156,17 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
   }
 
   function send({ machine, to, from, id, listener, text }) {
-    prune()
-    const name = nameOf(from)
-    const canReply = isId(id) && isId(listener)
-    const sender = canReply ? addressOf(register({ machine, listener, id, name }).session) : `${machine}/${name}`
     const slash = to.indexOf('/')
     const target = to.slice(0, slash)
-    if (slash < 1 || !machines.has(target)) {
+    if (!machines.names().includes(target)) {
       return { status: 404, code: 'unknown-machine', reason: `"${clean(to)}" does not start with a machine this hub knows.` }
     }
     if (!text.trim() || text.length > MAX_TEXT) {
       return { status: 400, code: 'bad-text', reason: `A message has 1 to ${MAX_TEXT} characters.` }
     }
+    const name = nameOf(from)
+    const canReply = isId(id) && isId(listener)
+    const sender = canReply ? addressOf(register({ machine, listener, id, name }).session) : `${machine}/${name}`
     const { session, ...refusal } = find(target, clean(to.slice(slash + 1)))
     if (!session) {
       return { status: 404, ...refusal }
@@ -184,43 +181,45 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
     return { status: 200, to: addressOf(session), isOnline: isOnline(session) }
   }
 
-  function poll({ machine, id, listener, name, entered, holding, res }) {
+  function poll({ machine, id, listener, name, entered, holding, res, answer }) {
     const { session, isChanged } = register({ machine, listener, id, name })
     if (drop(session, entered) || isChanged) {
       save()
     }
     const key = keyOf(machine, listener)
     polls.get(key)?.()
+    const deliver = () => answer(200, { mail: nextFor(session, holding), machines: machines.names() })
     if (nextFor(session, holding).length > 0) {
-      return reply(res, 200, { mail: nextFor(session, holding) })
+      return deliver()
     }
     const forget = () => {
       clearTimeout(timer)
 
-      return polls.get(key) === answer && polls.delete(key)
+      return polls.get(key) === wake && polls.delete(key)
     }
-    const answer = () => {
+    const wake = () => {
       forget()
-      reply(res, 200, { mail: nextFor(session, holding) })
+      deliver()
     }
-    const timer = setTimeout(answer, holdMs)
-    polls.set(key, answer)
+    const timer = setTimeout(wake, holdMs)
+    polls.set(key, wake)
     res.on('close', () => {
       if (forget()) {
-        markAway(session)
+        Object.assign(session, { isCut: true, lastSeenAt: now() })
       }
     })
   }
 
   // Unread mail outlives the process, so `claude --resume` still gets it.
   function leave({ machine, id, listener, entered }) {
-    const session = sessions.get(keyOf(machine, listener))
+    const key = keyOf(machine, listener)
+    const session = sessions.get(key)
     if (session) {
-      session.id = id
+      polls.delete(key)
+      Object.assign(session, { id, lastSeenAt: now() - ONLINE_MS })
       drop(session, entered)
-      markAway(session)
       if (session.mail.length === 0) {
-        sessions.delete(keyOf(machine, listener))
+        sessions.delete(key)
       }
       save()
     }
@@ -228,12 +227,12 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
 
   // On a machine with a session online, one that does not poll has ended. All away means the machine sleeps.
   function list() {
-    prune()
     const all = [...sessions.values()]
     const awake = new Set(all.filter(isOnline).map(session => session.machine))
 
-    return all
+    const rows = all
       .filter(session => isOnline(session) || !awake.has(session.machine))
+      .sort((a, b) => a.lastSeenAt - b.lastSeenAt)
       .map(session => ({
         address: addressOf(session),
         machine: session.machine,
@@ -241,22 +240,23 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
         isOnline: isOnline(session),
         lastSeenAt: session.lastSeenAt,
       }))
-      .sort((a, b) => a.address.localeCompare(b.address))
+
+    // Two processes can have one session open. It is one row, of the process that was here last.
+    return [...new Map(rows.map(row => [row.address, row])).values()].sort((a, b) => a.address.localeCompare(b.address))
   }
 
-  async function handle(req, res) {
-    const isText = req.headers.accept === 'text/plain'
-    const answer = (status, body, text = body.reason) => (isText ? replyText(res, status, text) : reply(res, status, body))
+  async function handle(req, res, answer) {
     const machine = machines.ofToken(/^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1] ?? '')
     if (!machine) {
       return answer(401, { code: 'bad-token', reason: 'The hub does not know this token.' })
     }
+    prune()
     const route = `${req.method} ${req.url}`
 
     if (route === 'GET /v1/sessions') {
       const rows = list()
 
-      return answer(200, { machine, sessions: rows }, rows.map(row => `${row.address}${row.isOnline ? '' : '  (away)'}`).join('\n'))
+      return answer(200, { machine, machines: machines.names(), sessions: rows }, rows.map(row => `${row.address}${row.isOnline ? '' : '  (away)'}`).join('\n'))
     }
     if (route === 'POST /v1/send') {
       const form = new URLSearchParams(await readBody(req))
@@ -273,7 +273,7 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
         return answer(400, { code: 'bad-session', reason: 'No valid session and listener ID.' })
       }
       if (route === 'POST /v1/poll') {
-        return poll({ machine, id, listener, name: nameOf(name), entered: setOf(entered), holding: setOf(holding), res })
+        return poll({ machine, id, listener, name: nameOf(name), entered: setOf(entered), holding: setOf(holding), res, answer })
       }
       leave({ machine, id, listener, entered: setOf(entered) })
 
@@ -284,12 +284,19 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
   }
 
   return http.createServer((req, res) => {
-    handle(req, res).catch(error => {
+    const isText = req.headers.accept === 'text/plain'
+    const answer = (status, body, text = body.reason) => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.writeHead(status, { 'content-type': isText ? 'text/plain; charset=utf-8' : 'application/json' })
+        res.end(isText ? text : JSON.stringify(body))
+      }
+    }
+    handle(req, res, answer).catch(error => {
       if (error?.code === 'TOO_BIG') {
-        return reply(res, 413, { code: 'too-big', reason: 'The message is too long.' })
+        return answer(413, { code: 'too-big', reason: 'The message is too long.' })
       }
       console.error(error)
-      reply(res, 500, { code: 'failed', reason: 'The hub failed.' })
+      answer(500, { code: 'failed', reason: 'The hub failed.' })
     })
   })
 }
@@ -300,16 +307,6 @@ function parseObject(text) {
   } catch {
     return {}
   }
-}
-
-function reply(res, status, body) {
-  if (!res.writableEnded && !res.destroyed) {
-    res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
-  }
-}
-
-function replyText(res, status, text) {
-  res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' }).end(text)
 }
 
 async function readBody(req) {

@@ -6,28 +6,34 @@ import { frameMail, listRows, parseSettings } from '../hooks/mail'
 const ME = 'aaaaaaaa-0000-4000-8000-000000000001'
 const LETTER = { id: 'l7', from: 'laptop/bob [bbbbbbbb]', canReply: true, at: '2026-01-01T00:00:00.000Z', text: 'ping' }
 
+const KNOWN = { machine: 'desk', machines: ['desk', 'laptop'], sessions: [] }
+
 type Answer = { status?: number; body: unknown }
 
-function world(on: On, answer: (route: string) => Answer | Promise<Answer>) {
+function world(on: On, answer: (route: string) => Answer | Promise<Answer>, sessions = (): Answer => ({ body: KNOWN })) {
   const clock = mock.clock(on)
   const prompts: string[] = []
   const calls: string[] = []
   const bodies: string[] = []
   const refusals: string[] = []
   const local: string[] = []
+  const notices: (string | undefined)[] = []
   mock.env(on, { HOME: '/home/me' })
   on('session.id', () => ({ value: ME }))
   on('session.cwd', () => ({ value: '/work/orders' }))
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('fs.exists', () => ({ value: true }))
-  on('fs.list', () => ({
-    value: ['11.json', '12.json'].map(name => ({ name, kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false })),
-  }))
+  on('fs.list', () => ({ value: [{ name: '12.json', kind: 'file', size: 1, mtimeMs: 0, isLink: false }] }))
   on('fs.read', (_$, e) => ({
     value: e.path.endsWith('/env')
       ? 'SESSION_MAIL_HUB=http://hub.test:1\nSESSION_MAIL_TOKEN=secret\n'
-      : JSON.stringify(e.path.endsWith('/11.json') ? { sessionId: 'other', name: 'feature/login' } : { sessionId: ME, name: 'Orders work' }),
+      : JSON.stringify({ sessionId: ME, name: 'Orders work' }),
   }))
+  on('ui.status', (_$, e) => {
+    notices.push(e.text)
+
+    return { value: undefined }
+  })
   on('session.send', (_$, e) => {
     local.push(String(e.to))
 
@@ -45,12 +51,12 @@ function world(on: On, answer: (route: string) => Answer | Promise<Answer>) {
     const route = e.url.replace('http://hub.test:1/v1/', '')
     calls.push(route)
     bodies.push(String(e.init?.body))
-    const { status = 200, body } = await answer(route)
+    const { status = 200, body } = route === 'sessions' ? sessions() : await answer(route)
 
     return { value: { status, ok: status < 400, headers: {}, text: JSON.stringify(body) } }
   })
 
-  return { clock, prompts, calls, bodies, refusals, local }
+  return { clock, prompts, calls, bodies, refusals, local, notices }
 }
 
 test('a letter from the hub enters the session once, and the next poll reports it', async ($, on) => {
@@ -73,7 +79,7 @@ test('a letter from the hub enters the session once, and the next poll reports i
 
 test('mail whose prompt is refused stays, and enters later', async ($, on) => {
   let polls = 0
-  const { clock, prompts, refusals } = world(on, () => {
+  const { clock, prompts, refusals, notices } = world(on, () => {
     polls += 1
 
     return polls === 1 ? { body: { mail: [LETTER] } } : new Promise(() => {})
@@ -82,22 +88,24 @@ test('mail whose prompt is refused stays, and enters later', async ($, on) => {
   await $.session.start({ cwd: '/work/orders', surface: 'terminal', isInteractive: true })
   await clock.advance(60_000)
   expect(prompts).toEqual([])
+  expect(notices).toEqual(['session-mail: 1 message(s) wait, because their prompt is refused (blocked)'])
   await clock.advance(600_000)
   expect(prompts.length).toBe(1)
+  expect(notices.at(-1)).toBe(undefined)
 })
 
 test('an address goes to the hub alone, and a session on this machine gets its mail from Claude Code', async ($, on) => {
-  const { calls, bodies, local } = world(on, () => ({ body: { isOnline: true } }))
+  const { calls, bodies, local } = world(on, () => ({ body: { to: 'laptop/bob [bbbbbbbb]', isOnline: true } }))
   const send = (to: string) => $.session.send({ to, text: 'a&b', origin: { kind: 'model' } })
 
   expect(await send('bob')).toEqual({ isDelivered: true })
   expect(await send('nobody')).toEqual({ isDelivered: false, reason: 'Nobody has that name.' })
   expect(await send('feature/login')).toEqual({ isDelivered: true })
-  expect(calls).toEqual([])
+  expect(calls).toEqual(['sessions'])
   expect(await send('laptop/bob')).toEqual({ isDelivered: true })
-  expect(calls).toEqual(['send'])
+  expect(calls).toEqual(['sessions', 'send'])
   expect(local).toEqual(['bob', 'nobody', 'feature/login'])
-  expect(bodies).toEqual([`to=laptop%2Fbob&from=Orders%20work&session=${ME}&listener=&text=a%26b`])
+  expect(bodies.slice(1)).toEqual([`to=laptop%2Fbob&from=Orders%20work&session=${ME}&listener=&text=a%26b`])
 })
 
 test('Claude learns that a session is away, under the address the hub gives', async ($, on) => {
@@ -109,14 +117,20 @@ test('Claude learns that a session is away, under the address the hub gives', as
   expect(JSON.stringify(out)).toContain('laptop/bob [bbbbbbbb] is away')
 })
 
-test('a name that starts with no known machine goes to Claude Code', async ($, on) => {
-  const { local } = world(on, () => ({ status: 404, body: { code: 'unknown-machine', reason: 'No such machine.' } }))
+test('an answer that does not confirm the message is a failure', async ($, on) => {
+  let body: unknown = { error: 'bad gateway' }
+  world(on, () => ({ status: 502, body }))
+  for (body of [{ error: 'bad gateway' }, null, 7]) {
+    expect((await $.session.send({ to: 'laptop/bob', text: 'hi', origin: { kind: 'model' } })).isDelivered).toBe(false)
+  }
+})
 
-  expect(await $.session.send({ to: 'docs/api', text: 'hi', origin: { kind: 'model' } })).toEqual({
-    isDelivered: false,
-    reason: 'Nobody has that name.',
+test('without the hub, Claude Code still delivers on this machine', async ($, on) => {
+  world(on, () => ({ body: {} }), () => {
+    throw new Error('connection refused')
   })
-  expect(local).toEqual(['docs/api'])
+
+  expect(await $.session.send({ to: 'feature/login', text: 'hi', origin: { kind: 'model' } })).toEqual({ isDelivered: true })
 })
 
 test('a refusal from the hub is the reason that Claude reads', async ($, on) => {
@@ -130,7 +144,8 @@ test('a refusal from the hub is the reason that Claude reads', async ($, on) => 
 
 test('ListAgents gains the sessions of other machines only', async ($, on) => {
   const row = { machine: 'laptop', address: 'laptop/bob [bbbbbbbb]', isOnline: true, lastSeenAt: 0 }
-  world(on, () => ({ body: { machine: 'desk', sessions: [row, { ...row, machine: 'desk', address: 'desk/me' }] } }))
+  const sessions = [row, { ...row, machine: 'desk', address: 'desk/me' }]
+  world(on, () => ({ body: {} }), () => ({ body: { ...KNOWN, sessions } }))
   on('tool.call', { tool: 'ListAgents' }, () => ({ result: { listing: 'Peer sessions (0)' } }))
   const out = await $.tool.call({ tool: 'ListAgents' })
 

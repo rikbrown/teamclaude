@@ -7,9 +7,12 @@ const CALL_TIMEOUT_MS = 15_000
 const UNCONFIGURED_WAIT_MS = 60_000
 const MAX_BACKOFF_MS = 30_000
 const FAILURES_BEFORE_NOTICE = 3
-const REMOTE = /^[a-z0-9][a-z0-9-]*\/./
 
 type Hub = { url: string; token: string }
+
+type Sessions = { machine: string; machines: string[]; sessions: Row[] }
+
+type Sent = { to: string; isOnline: boolean } | { to?: undefined; reason: string }
 
 type RunningSession = { path: string; sessionId?: string; name?: string }
 
@@ -20,6 +23,8 @@ let inbox: Mail[] = []
 let entered: string[] = []
 let isEntering = false
 let sessionFile: string | undefined
+let machines: string[] | undefined
+const notices: { inbox?: string; poll?: string } = {}
 const queuedFor = new Map<string, string>()
 
 async function readHub($: EngineInterface): Promise<Hub | undefined> {
@@ -44,6 +49,29 @@ async function call(
     ...init,
     headers: { authorization: `Bearer ${hub.token}` },
   })
+}
+
+async function readSessions($: EngineInterface, hub: Hub): Promise<Sessions | undefined> {
+  try {
+    const response = await call($, hub, 'sessions')
+    const answer = JSON.parse(response.text) as Sessions
+    if (!response.ok) {
+      return undefined
+    }
+    machines = answer.machines
+
+    return answer
+  } catch {
+    return undefined
+  }
+}
+
+// The plugin has one status line, and both loops can have something to say.
+function setNotice($: EngineInterface, loop: 'inbox' | 'poll', text: string | undefined): void {
+  if (notices[loop] !== text) {
+    notices[loop] = text
+    $.ui.status(notices.inbox ?? notices.poll)
+  }
 }
 
 const backoff = (failures: number): number => Math.min(MAX_BACKOFF_MS, 1_000 * 2 ** (failures - 1))
@@ -86,15 +114,13 @@ async function enterInbox($: EngineInterface): Promise<void> {
       const { drop } = await $.prompt.submit({ text: frameMail(batch), wait: false })
       if (drop !== undefined) {
         drops += 1
-        if (drops === FAILURES_BEFORE_NOTICE) {
-          $.ui.status(`session-mail: ${batch.length} message(s) wait, because their prompt is refused (${drop})`)
+        if (drops >= FAILURES_BEFORE_NOTICE) {
+          setNotice($, 'inbox', `session-mail: ${batch.length} message(s) wait, because their prompt is refused (${drop})`)
         }
         await $.clock.sleep(backoff(drops))
         continue
       }
-      if (drops >= FAILURES_BEFORE_NOTICE) {
-        $.ui.status(undefined)
-      }
+      setNotice($, 'inbox', undefined)
       drops = 0
       inbox = inbox.slice(batch.length)
       entered = [...entered, ...batch.map(mail => mail.id)]
@@ -113,9 +139,13 @@ async function pollOnce($: EngineInterface, hub: Hub): Promise<void> {
   if (!response.ok) {
     throw new Error(response.status === 401 ? 'the hub refused the token' : `the hub answered ${response.status}`)
   }
-  const { mail } = JSON.parse(response.text) as { mail: Mail[] }
+  const answer = JSON.parse(response.text) as { mail: Mail[]; machines: string[] }
+  if (!isListening) {
+    return
+  }
+  machines = answer.machines
   entered = entered.filter(id => !reported.includes(id))
-  inbox = [...inbox, ...mail]
+  inbox = [...inbox, ...answer.mail]
   void enterInbox($).catch(error => $.ui.log(`session-mail: could not deliver mail: ${error}`))
 }
 
@@ -133,14 +163,12 @@ async function listen($: EngineInterface): Promise<void> {
         continue
       }
       await pollOnce($, hub)
-      if (failures >= FAILURES_BEFORE_NOTICE) {
-        $.ui.status(undefined)
-      }
+      setNotice($, 'poll', undefined)
       failures = 0
     } catch (error) {
       failures += 1
-      if (failures === FAILURES_BEFORE_NOTICE) {
-        $.ui.status(`session-mail: no mail from other machines (${error instanceof Error ? error.message : error})`)
+      if (failures >= FAILURES_BEFORE_NOTICE) {
+        setNotice($, 'poll', `session-mail: no mail from other machines (${error instanceof Error ? error.message : error})`)
       }
       await $.clock.sleep(backoff(failures))
     }
@@ -157,10 +185,12 @@ export const register: Register = on => {
   })
 
   on('session.end', async ($, e, next) => {
-    const isOver = e.reason !== 'clear' && e.reason !== 'resume'
-    const hub = isListening && isOver ? await readHub($) : undefined
-    if (hub) {
+    const isOver = isListening && e.reason !== 'clear' && e.reason !== 'resume'
+    if (isOver) {
       isListening = false
+    }
+    const hub = isOver ? await readHub($) : undefined
+    if (hub) {
       const body = JSON.stringify({ listener, session: e.sessionId, entered })
       await call($, hub, 'leave', { body, timeoutMs: 1_000 }).catch(() => undefined)
     }
@@ -170,10 +200,13 @@ export const register: Register = on => {
 
   on('session.send', async ($, e, next) => {
     // SendMessage reports Claude Code's own result once next() has run, even when this hook returns another one.
-    // So a session on this machine whose name looks like an address is found by its name, before any next().
-    const hub = REMOTE.test(e.to) ? await readHub($) : undefined
-    const wanted = e.to.replace(/ \[\w+\]$/, '')
-    if (!hub || (await runningSessions($)).some(({ name }) => name === wanted)) {
+    // So the machine names decide who delivers, before any next().
+    const slash = e.to.indexOf('/')
+    const hub = slash > 0 ? await readHub($) : undefined
+    if (hub && !machines) {
+      await readSessions($, hub)
+    }
+    if (!hub || !machines?.includes(e.to.slice(0, slash))) {
       return next(e)
     }
     const session = await $.session.id()
@@ -181,21 +214,23 @@ export const register: Register = on => {
     const body = Object.entries(form)
       .map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
       .join('&')
-    let answer: { code?: string; reason?: string; to?: string; isOnline?: boolean }
+    let answer: Sent
     try {
-      answer = JSON.parse((await call($, hub, 'send', { body })).text)
+      const response = await call($, hub, 'send', { body })
+      answer = JSON.parse(response.text) as Sent
+      if (answer.to === undefined && !answer.reason) {
+        throw new Error(`status ${response.status}`)
+      }
     } catch (error) {
       return {
         isDelivered: false,
         reason: `The session mail hub gave no valid answer (${error}), so it is unknown whether the message arrived.`,
       }
     }
-    if (answer.code === 'unknown-machine') {
-      return next(e)
-    }
-    if (answer.reason !== undefined) {
+    if (answer.to === undefined) {
       return { isDelivered: false, reason: answer.reason }
     }
+    queuedFor.delete(e.to)
     if (!answer.isOnline) {
       queuedFor.set(e.to, `${answer.to} is away: its machine sleeps, or the session has ended. The hub keeps the message and delivers it if that session comes back within 7 days.`)
     }
@@ -220,8 +255,7 @@ export const register: Register = on => {
     if (!hub || out.deny !== undefined || out.isError) {
       return out
     }
-    const response = await call($, hub, 'sessions').catch(() => undefined)
-    const answer = response?.ok ? (JSON.parse(response.text) as { machine: string; sessions: Row[] }) : undefined
+    const answer = await readSessions($, hub)
     const rows = answer
       ? listRows(answer.sessions.filter(row => row.machine !== answer.machine), await $.clock.now())
       : 'Sessions on other machines: unknown, because the session mail hub does not answer.'

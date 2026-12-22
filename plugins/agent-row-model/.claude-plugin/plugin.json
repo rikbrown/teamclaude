@@ -1,0 +1,14 @@
+{
+  "name": "agent-row-model",
+  "displayName": "Agent Row Model",
+  "version": "0.1.0",
+  "description": "Shows each subagent's model and effort in its row of the agent list, with its elapsed time and tokens",
+  "author": {
+    "name": "Rik Brown",
+    "url": "https://github.com/rikbrown"
+  },
+  "homepage": "https://github.com/rikbrown/teamclaude/blob/rik/main/plugins/agent-row-model/README.md",
+  "repository": "https://github.com/rikbrown/teamclaude",
+  "license": "MIT",
+  "keywords": ["subagents", "model", "effort", "statusline", "mod"]
+}

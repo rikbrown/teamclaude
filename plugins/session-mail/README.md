@@ -8,7 +8,7 @@ other machines, through a small hub that you run:
   message between two tool calls. A draft in the prompt box stays there.
 - Messages that arrive together enter as one prompt, with the full text in it, so the receiver makes no extra call to
   read them.
-- If the other machine is asleep, the hub keeps the message and delivers it when that session is back.
+- If the other machine is asleep, the hub keeps the message for 7 days and delivers it when that session is back.
 
 It does not need Remote Control, so it also works with `ANTHROPIC_BASE_URL` set to a proxy.
 
@@ -40,7 +40,7 @@ token. Neither needs a restart.
 ### Keep it running on macOS
 
 Save this as `~/Library/LaunchAgents/session-mail-hub.plist`. Use full paths, because launchd does not expand `~` and
-does not read your shell's `PATH`:
+does not read your shell's `PATH`. `which node` prints the path of Node.js:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -115,7 +115,7 @@ sessions on a machine have the same name, and it still works after a session is 
 
 ### Other agents and scripts
 
-The `session-mail` command sends to a session from any shell, so an agent that is not Claude Code can report to one:
+The `session-mail` command (in `~/.local/bin`, which has to be on your `PATH`) sends to a session from any shell, so an agent that is not Claude Code can report to one:
 
 ```bash
 session-mail list
@@ -147,13 +147,20 @@ message entered its conversation. `SESSION_MAIL_HUB_DIR` and `SESSION_MAIL_CONFI
 
 - A session reports a message as entered with its next request to the hub, up to 50 seconds later. If the session is
   killed before that, the message enters again when you resume it. A normal exit reports at once.
-- The hub forgets a session, and the mail that waits for it, 7 days after the session was last seen.
-- A message has at most 100,000 characters, and a session at most 500 waiting messages.
+- The hub deletes a message 7 days after it was sent, also when the session never got it.
+- A message has at most 100,000 characters, and a session at most 500 waiting messages. A long backlog enters in several
+  prompts of up to 200,000 characters each.
+- If Claude Code refuses the prompt, for example because another hook blocks it, the mod keeps the mail, tries again, and
+  shows a line in the status bar after three refusals.
+- When two Claude Code processes have the same session open, only one of them gets each message. When one of them ends, the
+  other takes over the mail that waited for it.
 - Only interactive sessions receive mail. A `claude -p` run can send.
+- After `/clear`, `/resume` or `/rename`, the other machines see the new name up to 50 seconds later. Mail to the old name
+  still arrives until then.
 - A session counts as away when its connection closes, or 90 seconds after its last request when the machine goes to
   sleep. Mail sent before that is reported as delivered, and waits.
 - The list leaves out an away session when its machine has another session online, because it has probably ended. Mail
   to its full address still waits for it, for example until `claude --resume`.
 - A message to a session on the same machine uses Claude Code's own messaging, unless you give the full address with the
-  machine name.
+  machine name. A local session whose own name looks like an address, such as `feature/login`, goes before the hub.
 - `notify_when_idle` is not supported for a session on another machine.

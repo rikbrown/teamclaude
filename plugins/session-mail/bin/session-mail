@@ -26,6 +26,17 @@ call() {
   curl --silent --show-error --max-time 20 --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$@"
 }
 
+# Prints the hub's answer. The status comes last, because older curl versions have no --fail-with-body.
+request() {
+  local output
+  output="$(call "$hub" "$token" --header 'Accept: text/plain' --write-out '\n%{http_code}' "$@")" || return 1
+  if [[ "${output##*$'\n'}" != 200 ]]; then
+    echo "session-mail: ${output%$'\n'*}" >&2
+    return 1
+  fi
+  echo "${output%$'\n'*}"
+}
+
 load() {
   if [[ ! -r "$config" ]]; then
     echo "session-mail: no $config. Run: session-mail setup <hub-url>" >&2
@@ -47,9 +58,8 @@ case "${1:-}" in
       IFS= read -r token || true
     fi
     token="$(printf '%s' "$token" | tr -d '[:space:]')"
-    status="$(call "$hub" "$token" --output /dev/null --write-out '%{http_code}' "$hub/v1/sessions")" || exit 1
-    if [[ "$status" != 200 ]]; then
-      echo "session-mail: the hub answered $status, so nothing was saved" >&2
+    if ! request "$hub/v1/sessions" >/dev/null; then
+      echo "session-mail: nothing was saved" >&2
       exit 1
     fi
     mkdir -p "$(dirname "$config")"
@@ -59,7 +69,7 @@ case "${1:-}" in
     ;;
   list)
     load
-    call "$hub" "$token" --fail-with-body "$hub/v1/sessions?format=text"
+    request "$hub/v1/sessions"
     ;;
   send)
     shift
@@ -69,6 +79,7 @@ case "${1:-}" in
     from="$(basename "$PWD")"
     if [[ "${1:-}" == --from ]]; then
       from="${2:-}"
+      [[ -n "$from" ]] || usage
       shift 2
     fi
     load
@@ -77,13 +88,7 @@ case "${1:-}" in
     else
       body="$(cat)"
     fi
-    if answer="$(printf '%s' "$body" | call "$hub" "$token" --fail-with-body --url-query "to=$to" --url-query "from=$from" \
-      --header 'Content-Type: text/plain' --data-binary @- "$hub/v1/send")"; then
-      echo "sent to $to"
-    else
-      echo "session-mail: not sent. $answer" >&2
-      exit 1
-    fi
+    printf '%s' "$body" | request --data-urlencode "to=$to" --data-urlencode "from=$from" --data-urlencode 'text@-' "$hub/v1/send"
     ;;
   *) usage ;;
 esac

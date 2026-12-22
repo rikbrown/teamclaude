@@ -19,69 +19,6 @@
       "description": "TeamClaude fleet usage at the right of the prompt footer, and per-seat bars in a /teamclaude pane.",
       "category": "productivity",
       "keywords": ["teamclaude", "quota", "usage", "statusline", "mod"]
-    },
-    {
-      "name": "jump-to-last-prompt",
-      "source": "./plugins/jump-to-last-prompt",
-      "description": "Scroll the fullscreen transcript to your last prompt with /last or a key chord.",
-      "category": "productivity",
-      "keywords": ["transcript", "scroll", "navigation", "mod"]
-    },
-    {
-      "name": "conn-retry",
-      "source": "./plugins/conn-retry",
-      "description": "Retry with exponential backoff when a response dies on \"Connection lost mid-response\".",
-      "category": "productivity",
-      "keywords": ["retry", "backoff", "api-error", "mod"]
-    },
-    {
-      "name": "self-compact",
-      "source": "./plugins/self-compact",
-      "description": "A tool that lets Claude run /compact on its own session, then resume with a prompt it writes, and a reminder to use it when the context is large.",
-      "category": "productivity",
-      "keywords": ["compact", "context", "tool", "mod"]
-    },
-    {
-      "name": "decisions",
-      "source": "./plugins/decisions",
-      "description": "A ledger of the decisions Claude asks you to make, and its answers to you drawn as replies: a pane, a band of open IDs and unread replies, and a chord to jump to each.",
-      "category": "productivity",
-      "keywords": ["decisions", "questions", "replies", "pane", "transcript", "mod"]
-    },
-    {
-      "name": "copy-quote",
-      "source": "./plugins/copy-quote",
-      "description": "A [Copy] button under each reply that quotes a draft, which copies the draft without the quote bars.",
-      "category": "productivity",
-      "keywords": ["transcript", "clipboard", "copy", "mod"]
-    },
-    {
-      "name": "agent-row-model",
-      "source": "./plugins/agent-row-model",
-      "description": "Shows each subagent's model and effort in its row of the agent list, with its elapsed time and tokens.",
-      "category": "productivity",
-      "keywords": ["subagents", "model", "effort", "statusline", "mod"]
-    },
-    {
-      "name": "permission-triage",
-      "source": "./plugins/permission-triage",
-      "description": "Decides each Bash permission prompt, so no unattended session waits on one: allows an rm inside the worktree or a temp directory, denies the rest, and leaves the privacy check's prompts to the person.",
-      "category": "workflow",
-      "keywords": ["permissions", "bash", "rm", "unattended", "hook"]
-    },
-    {
-      "name": "agy",
-      "source": "./plugins/agy",
-      "description": "Gemini agent types that run Google's Antigravity CLI (agy) on your machine, with your own sign-in.",
-      "category": "workflow",
-      "keywords": ["gemini", "antigravity", "agy", "subagents", "mod"]
-    },
-    {
-      "name": "session-mail",
-      "source": "./plugins/session-mail",
-      "description": "SendMessage and ListAgents reach your Claude Code sessions on other machines, through a small hub you run.",
-      "category": "productivity",
-      "keywords": ["sessions", "messages", "multi-machine", "mod"]
     }
   ]
 }

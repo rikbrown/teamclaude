@@ -69,7 +69,7 @@ Already logged into Claude Code? `teamclaude import` takes its credentials inste
 - Serves OpenAI models next to Claude ones — a supervised local sidecar translates `gpt-*` requests onto a ChatGPT subscription, with real model names in `/model` and GPT subagents dispatchable from a Claude parent (`sidecars` + `customModels`, this fork).
 - Ships those subagents as a Claude Code plugin: one named agent per model **and effort level**, which the Agent tool's `model` parameter cannot express (`/plugin install rikclaude-agents@rikclaude`, this fork).
 - Shows the fleet's quota inside Claude Code: a readout in the prompt footer and per-seat bars in a pane, as a Claude Code mod ([`teamclaude-hud`](plugins/teamclaude-hud/README.md), `/plugin install teamclaude-hud@rikclaude`, this fork).
-- Lets Claude Code sessions on different machines message each other, through a small hub you run ([`session-mail`](plugins/session-mail/README.md), `/plugin install session-mail@rikclaude`, this fork).
+- My other Claude Code plugins, such as `session-mail`, `decisions` and `self-compact`, are in [rikbrown/claude-plugins](https://github.com/rikbrown/claude-plugins). That marketplace also lists the two plugins above.
 - No dependencies. Node built-ins only.
 
 ## Everyday commands

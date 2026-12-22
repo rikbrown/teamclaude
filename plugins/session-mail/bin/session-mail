@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+config="${SESSION_MAIL_CONFIG:-$HOME/.config/session-mail/env}"
+
+usage() {
+  cat >&2 <<'EOF'
+Usage:
+  session-mail setup <hub-url>                      save this machine's hub and token (asks for the token)
+  session-mail list                                 list the sessions that can get mail
+  session-mail send <address> [--from <name>] [text]  send text, or standard input, to a session
+
+An address is <machine>/<session name>, as `session-mail list` prints it.
+EOF
+  exit 2
+}
+
+setting() {
+  sed -n "s/^$1=//p" "$config" | tail -n 1
+}
+
+# The token goes to curl on a file descriptor, because other users can read a process's arguments.
+call() {
+  local hub="$1" token="$2"
+  shift 2
+  curl --silent --show-error --max-time 20 --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$@"
+}
+
+load() {
+  if [[ ! -r "$config" ]]; then
+    echo "session-mail: no $config. Run: session-mail setup <hub-url>" >&2
+    exit 1
+  fi
+  hub="$(setting SESSION_MAIL_HUB)"
+  token="$(setting SESSION_MAIL_TOKEN)"
+}
+
+case "${1:-}" in
+  setup)
+    hub="${2:-}"
+    [[ "$hub" =~ ^https?:// ]] || usage
+    hub="${hub%/}"
+    if [[ -t 0 ]]; then
+      read -rsp 'Token for this machine: ' token
+      echo >&2
+    else
+      IFS= read -r token || true
+    fi
+    token="$(printf '%s' "$token" | tr -d '[:space:]')"
+    status="$(call "$hub" "$token" --output /dev/null --write-out '%{http_code}' "$hub/v1/sessions")" || exit 1
+    if [[ "$status" != 200 ]]; then
+      echo "session-mail: the hub answered $status, so nothing was saved" >&2
+      exit 1
+    fi
+    mkdir -p "$(dirname "$config")"
+    (umask 077 && printf 'SESSION_MAIL_HUB=%s\nSESSION_MAIL_TOKEN=%s\n' "$hub" "$token" >"$config.new")
+    mv "$config.new" "$config"
+    echo "session-mail: saved $config"
+    ;;
+  list)
+    load
+    call "$hub" "$token" --fail-with-body "$hub/v1/sessions?format=text"
+    ;;
+  send)
+    shift
+    to="${1:-}"
+    [[ -n "$to" ]] || usage
+    shift
+    from="$(basename "$PWD")"
+    if [[ "${1:-}" == --from ]]; then
+      from="${2:-}"
+      shift 2
+    fi
+    load
+    if (($# > 0)); then
+      body="$*"
+    else
+      body="$(cat)"
+    fi
+    if answer="$(printf '%s' "$body" | call "$hub" "$token" --fail-with-body --url-query "to=$to" --url-query "from=$from" \
+      --header 'Content-Type: text/plain' --data-binary @- "$hub/v1/send")"; then
+      echo "sent to $to"
+    else
+      echo "session-mail: not sent. $answer" >&2
+      exit 1
+    fi
+    ;;
+  *) usage ;;
+esac

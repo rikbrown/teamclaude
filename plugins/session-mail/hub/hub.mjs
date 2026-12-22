@@ -14,8 +14,10 @@ const MAX_TEXT = 100_000
 const MAX_BODY = 512 * 1024
 const MAX_WAITING = 500
 const MACHINE = /^[a-z0-9][a-z0-9-]{0,62}$/
+const ID = /^[0-9a-f-]{8,64}$/i
 
 const sha256 = text => createHash('sha256').update(text).digest('hex')
+const numbers = value => new Set(Array.isArray(value) ? value.filter(Number.isFinite) : [])
 const oneLine = text => String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, 200)
 const refOf = session => session.id.slice(0, 8)
 const addressOf = session => `${session.machine}/${session.name} [${refOf(session)}]`
@@ -64,20 +66,39 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
   const machines = machineStore(dir)
   const statePath = join(dir, 'state.json')
   const sessions = new Map(Object.entries(readJson(statePath, {})))
-  const waiters = new Map()
+  const polls = new Map()
   let lastSeq = 0
 
   const save = () => writeJson(statePath, Object.fromEntries(sessions))
   const isOnline = session => now() - session.lastSeenAt < ONLINE_MS
   const keyOf = (machine, id) => `${machine}:${id}`
 
-  // Time-based, so a hub that lost its state never reuses a number a client has already passed.
+  // Time-based, so a hub that lost its state never reuses a number that a client still reports.
   const nextSeq = () => (lastSeq = Math.max(now(), lastSeq + 1))
 
-  function wake(key) {
-    for (const answer of waiters.get(key) ?? []) {
-      answer()
+  const heldBy = (machine, listener) =>
+    [...sessions.values()].find(session => session.machine === machine && session.listener === listener)
+
+  // A listener is one Claude Code process. It has one mailbox, which follows it to the next session ID after /clear.
+  function touch({ machine, listener, id, name }) {
+    const key = keyOf(machine, id)
+    const before = heldBy(machine, listener)
+    const known = sessions.get(key)
+    const session = known ?? { machine, id, name, lastSeenAt: 0, mail: [] }
+    const isMoved = before !== undefined && before !== session
+    if (isMoved) {
+      session.mail = [...before.mail, ...session.mail].sort((a, b) => a.seq - b.seq)
+      sessions.delete(keyOf(machine, before.id))
     }
+    const isChanged = !known || isMoved || session.listener !== listener || session.name !== name
+    Object.assign(session, { listener, name, lastSeenAt: now() })
+    sessions.set(key, session)
+
+    return { session, isChanged }
+  }
+
+  function markAway(session) {
+    session.lastSeenAt = Math.min(session.lastSeenAt, now() - ONLINE_MS)
   }
 
   function prune() {
@@ -93,7 +114,7 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
   }
 
   function drop(session, entered) {
-    const kept = session.mail.filter(mail => mail.seq > entered)
+    const kept = session.mail.filter(mail => !entered.has(mail.seq))
     const isChanged = kept.length !== session.mail.length
     session.mail = kept
 
@@ -121,7 +142,7 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
         }
   }
 
-  function send({ machine, to, from, sender, text }) {
+  function send({ machine, to, from, id, listener, text }) {
     const slash = to.indexOf('/')
     const target = to.slice(0, slash)
     if (slash < 1 || !machines.has(target)) {
@@ -138,71 +159,73 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
     if (session.mail.length >= MAX_WAITING) {
       return { status: 429, code: 'full', reason: `${addressOf(session)} already has ${MAX_WAITING} messages waiting.` }
     }
-    const known = sender ? sessions.get(keyOf(machine, sender)) : undefined
+    const name = oneLine(from) || 'unnamed'
+    const canReply = ID.test(id) && ID.test(listener)
     session.mail.push({
       seq: nextSeq(),
-      from: known ? addressOf(known) : `${machine}/${oneLine(from) || 'unnamed'}`,
-      canReply: known !== undefined,
+      from: canReply ? addressOf(touch({ machine, listener, id, name }).session) : `${machine}/${name}`,
+      canReply,
       at: new Date(now()).toISOString(),
       text,
     })
     save()
-    wake(keyOf(session.machine, session.id))
+    polls.get(keyOf(session.machine, session.listener))?.()
 
     return { status: 200, to: addressOf(session), isOnline: isOnline(session), lastSeenAt: session.lastSeenAt }
   }
 
-  function poll({ machine, id, name, after, entered, res }) {
-    const key = keyOf(machine, id)
-    const session = sessions.get(key) ?? { machine, id, name, lastSeenAt: 0, mail: [] }
-    const isNew = !sessions.has(key)
-    const isRenamed = session.name !== name
-    session.name = name
-    session.lastSeenAt = now()
-    sessions.set(key, session)
-    if (drop(session, entered) || isNew || isRenamed) {
+  function poll({ machine, id, listener, name, entered, holding, res }) {
+    const { session, isChanged } = touch({ machine, listener, id, name })
+    if (drop(session, entered) || isChanged) {
       save()
     }
-
-    const fresh = () => (sessions.get(key)?.mail ?? []).filter(mail => mail.seq > after)
+    const key = keyOf(machine, listener)
+    polls.get(key)?.()
+    const fresh = () => (heldBy(machine, listener)?.mail ?? []).filter(mail => !holding.has(mail.seq))
     if (fresh().length > 0) {
       return reply(res, 200, { mail: fresh() })
     }
-    const held = waiters.get(key) ?? new Set()
-    waiters.set(key, held)
-    const forget = () => {
-      clearTimeout(timer)
-      held.delete(answer)
-      if (held.size === 0 && waiters.get(key) === held) {
-        waiters.delete(key)
-      }
-    }
     const answer = () => {
-      forget()
+      clearTimeout(timer)
+      if (polls.get(key) === answer) {
+        polls.delete(key)
+      }
       reply(res, 200, { mail: fresh() })
     }
     const timer = setTimeout(answer, holdMs)
-    held.add(answer)
-    res.on('close', forget)
+    polls.set(key, answer)
+    res.on('close', () => {
+      clearTimeout(timer)
+      if (polls.get(key) === answer) {
+        polls.delete(key)
+        const gone = heldBy(machine, listener)
+        if (gone) {
+          markAway(gone)
+        }
+      }
+    })
   }
 
   // Unread mail outlives the session, so `claude --resume` still gets it.
-  function leave({ machine, id, entered }) {
-    const key = keyOf(machine, id)
-    const session = sessions.get(key)
+  function leave({ machine, listener, entered }) {
+    const session = heldBy(machine, listener)
     if (session) {
       drop(session, entered)
-      session.lastSeenAt = Math.min(session.lastSeenAt, now() - ONLINE_MS)
+      markAway(session)
       if (session.mail.length === 0) {
-        sessions.delete(key)
+        sessions.delete(keyOf(machine, session.id))
       }
       save()
-      wake(key)
     }
   }
 
-  const list = () =>
-    [...sessions.values()]
+  // On a machine with a session online, one that does not poll has ended. All away means the machine sleeps.
+  function list() {
+    const all = [...sessions.values()]
+    const awake = new Set(all.filter(isOnline).map(session => session.machine))
+
+    return all
+      .filter(session => isOnline(session) || !awake.has(session.machine))
       .map(session => ({
         address: addressOf(session),
         machine: session.machine,
@@ -211,6 +234,7 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
         lastSeenAt: session.lastSeenAt,
       }))
       .sort((a, b) => a.address.localeCompare(b.address))
+  }
 
   async function handle(req, res) {
     const url = new URL(req.url, 'http://hub')
@@ -219,7 +243,6 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
       return reply(res, 401, { code: 'bad-token', reason: 'The hub does not know this token.' })
     }
     const param = name => url.searchParams.get(name) ?? ''
-    const id = param('session')
     const route = `${req.method} ${url.pathname}`
 
     if (route === 'GET /v1/sessions') {
@@ -231,23 +254,26 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
     }
     if (route === 'POST /v1/send') {
       const text = await readBody(req)
-      const { status, ...answer } = send({ machine, to: param('to'), from: param('from'), sender: id, text })
+      const { status, ...answer } = send({
+        machine, to: param('to'), from: param('from'), id: param('session'), listener: param('listener'), text,
+      })
 
       return reply(res, status, answer)
     }
-    if (!/^[0-9a-f-]{8,64}$/i.test(id)) {
-      return reply(res, 400, { code: 'bad-session', reason: 'No valid session ID.' })
-    }
-    const entered = Number(param('entered')) || 0
-    if (route === 'POST /v1/poll') {
-      const name = oneLine(param('name')) || 'unnamed'
+    if (route === 'POST /v1/poll' || route === 'POST /v1/leave') {
+      const body = parseObject(await readBody(req))
+      const { session: id, listener } = body
+      if (!ID.test(listener) || (route === 'POST /v1/poll' && !ID.test(id))) {
+        return reply(res, 400, { code: 'bad-session', reason: 'No valid session and listener ID.' })
+      }
+      const entered = numbers(body.entered)
+      if (route === 'POST /v1/leave') {
+        leave({ machine, listener, entered })
 
-      return poll({ machine, id, name, after: Number(param('after')) || 0, entered, res })
-    }
-    if (route === 'POST /v1/leave') {
-      leave({ machine, id, entered })
+        return reply(res, 200, {})
+      }
 
-      return reply(res, 200, {})
+      return poll({ machine, id, listener, name: oneLine(body.name) || 'unnamed', entered, holding: numbers(body.holding), res })
     }
 
     return reply(res, 404, { code: 'no-route', reason: 'No such route.' })
@@ -267,6 +293,14 @@ export function createHub({ dir, holdMs = HOLD_MS, now = Date.now }) {
   server.on('close', () => clearInterval(pruning))
 
   return server
+}
+
+function parseObject(text) {
+  try {
+    return Object(JSON.parse(text))
+  } catch {
+    return {}
+  }
 }
 
 function reply(res, status, body) {

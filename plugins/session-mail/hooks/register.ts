@@ -12,11 +12,11 @@ const REMOTE = /^[a-z0-9][a-z0-9-]*\/./
 
 type Hub = { url: string; token: string }
 
+// The hub keeps one mailbox for each listener. It follows this process through /clear and /resume.
+const listener = crypto.randomUUID()
 let isListening = false
-let listeningAs: string | undefined
-let received = 0
-let entered = 0
 let inbox: Mail[] = []
+let entered: number[] = []
 let isEntering = false
 let sessionFile: string | undefined
 const queuedFor = new Map<string, string>()
@@ -101,7 +101,7 @@ async function enterInbox($: EngineInterface): Promise<void> {
       }
       drops = 0
       inbox = inbox.slice(batch.length)
-      entered = batch.at(-1)?.seq ?? entered
+      entered = [...entered, ...batch.map(mail => mail.seq)]
     }
   } finally {
     isEntering = false
@@ -110,21 +110,15 @@ async function enterInbox($: EngineInterface): Promise<void> {
 
 async function pollOnce($: EngineInterface, hub: Hub): Promise<void> {
   const session = await $.session.id()
-  if (session !== listeningAs) {
-    listeningAs = session
-    received = 0
-    entered = 0
-  }
   const name = await sessionName($, session)
-  const response = await call($, hub, 'poll', { session, name, after: received, entered }, { timeoutMs: POLL_TIMEOUT_MS })
+  const reported = entered
+  const body = JSON.stringify({ listener, session, name, entered: reported, holding: inbox.map(mail => mail.seq) })
+  const response = await call($, hub, 'poll', {}, { body, timeoutMs: POLL_TIMEOUT_MS })
   if (!response.ok) {
     throw new Error(response.status === 401 ? 'the hub refused the token' : `the hub answered ${response.status}`)
   }
+  entered = entered.filter(seq => !reported.includes(seq))
   const { mail } = JSON.parse(response.text) as { mail: Mail[] }
-  if (mail.length === 0 || (await $.session.id()) !== session) {
-    return
-  }
-  received = mail.at(-1)?.seq ?? received
   inbox = [...inbox, ...mail]
   void enterInbox($).catch(error => $.ui.log(`session-mail: could not deliver mail: ${error}`))
 }
@@ -167,12 +161,11 @@ export const register: Register = on => {
   })
 
   on('session.end', async ($, e, next) => {
-    const hub = isListening ? await readHub($) : undefined
+    const isOver = e.reason !== 'clear' && e.reason !== 'resume'
+    const hub = isListening && isOver ? await readHub($) : undefined
     if (hub) {
-      // After /clear or /resume the process goes on, and mail on its way in enters the next conversation.
-      isListening = e.reason === 'clear' || e.reason === 'resume'
-      const done = isListening ? received : entered
-      await call($, hub, 'leave', { session: e.sessionId, entered: done }, { timeoutMs: 1_000 }).catch(() => undefined)
+      isListening = false
+      await call($, hub, 'leave', {}, { body: JSON.stringify({ listener, entered }), timeoutMs: 1_000 }).catch(() => undefined)
     }
 
     return next(e)
@@ -188,7 +181,7 @@ export const register: Register = on => {
     const from = await sessionName($, session)
     let response: HttpResponse
     try {
-      response = await call($, hub, 'send', { to: e.to, from, session }, { body: e.text })
+      response = await call($, hub, 'send', { to: e.to, from, session, ...(isListening ? { listener } : {}) }, { body: e.text })
     } catch (error) {
       const local = await next(e)
 
@@ -204,7 +197,7 @@ export const register: Register = on => {
       return { isDelivered: false, reason: answer.reason ?? `The session mail hub answered ${response.status}.` }
     }
     if (!answer.isOnline) {
-      queuedFor.set(e.to, `${e.to} is away, for example asleep. The hub keeps the message and delivers it when that session is back.`)
+      queuedFor.set(e.to, `${e.to} is away: its machine sleeps, or the session has ended. The hub keeps the message and delivers it if that session comes back.`)
     }
 
     return { isDelivered: true }

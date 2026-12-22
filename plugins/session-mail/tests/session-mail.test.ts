@@ -12,6 +12,7 @@ function world(on: On, answer: (route: string, query: string, body: unknown) => 
   const clock = mock.clock(on)
   const prompts: string[] = []
   const calls: string[] = []
+  const bodies: string[] = []
   mock.env(on, { HOME: '/home/me' })
   on('session.id', () => ({ value: ME }))
   on('session.cwd', () => ({ value: '/work/orders' }))
@@ -31,17 +32,18 @@ function world(on: On, answer: (route: string, query: string, body: unknown) => 
   on('http.fetch', async (_$, e) => {
     const [route = '', query = ''] = e.url.replace('http://hub.test:1/v1/', '').split('?')
     calls.push(`${route}?${decodeURIComponent(query)}`)
+    bodies.push(String(e.init?.body))
     const { status = 200, body } = await answer(route, decodeURIComponent(query), e.init?.body)
 
     return { value: { status, ok: status < 400, headers: {}, text: JSON.stringify(body) } }
   })
 
-  return { clock, prompts, calls }
+  return { clock, prompts, calls, bodies }
 }
 
 test('a letter from the hub enters the session once, and the next poll reports it', async ($, on) => {
   let polls = 0
-  const { clock, prompts, calls } = world(on, () => {
+  const { clock, prompts, bodies } = world(on, () => {
     polls += 1
 
     return polls === 1 ? { body: { mail: [LETTER] } } : new Promise(() => {})
@@ -51,8 +53,10 @@ test('a letter from the hub enters the session once, and the next poll reports i
 
   expect(prompts.length).toBe(1)
   expect(prompts[0]).toContain('<mail from="laptop/bob [bbbbbbbb]" sent=')
-  expect(calls[0]).toContain('name=Orders work')
-  expect(calls[1]).toContain('after=7')
+  const [first, second] = bodies.map(body => JSON.parse(body))
+  expect(first).toMatchObject({ session: ME, name: 'Orders work', entered: [], holding: [] })
+  expect(second.listener).toBe(first.listener)
+  expect([...second.entered, ...second.holding]).toEqual([7])
 })
 
 test('SendMessage to machine/session goes to the hub, and a local name does not', async ($, on) => {

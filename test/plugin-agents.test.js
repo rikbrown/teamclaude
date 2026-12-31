@@ -14,7 +14,9 @@ const routingPath = `${pluginRoot}hooks/routing.md`;
 
 const AGENT_PREFIX = 'rikclaude-agents:';
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
-const COORDINATOR_PARAGRAPH = 'Load `SendMessage` with `ToolSearch` (`select:SendMessage`). You can message the coordinator at any point. If the code shows that the brief is wrong, stop, report it to the coordinator and end your turn. If the brief says what to do with a wrong item, such as skip it and report it, do that and continue with the other items. Do not invent an interface or a workaround. Do not widen the scope. List in your report each item that you left out. A rule in the brief about files, SSH, secrets or commands applies to your own tool calls. When a rule seems to block one step, send one question with your recommendation and continue with the work that it does not block.';
+const COORDINATOR_RULE = 'If the code shows that the brief is wrong, stop, report it to the coordinator and end your turn. If the brief says what to do with a wrong item, such as skip it and report it, do that and continue with the other items. Do not invent an interface or a workaround. Do not widen the scope. List in your report each item that you left out. A rule in the brief about files, SSH, secrets or commands applies to your own tool calls. When a rule seems to block one step, send one question with your recommendation and continue with the work that it does not block.';
+const COORDINATOR_PARAGRAPH = `Load \`SendMessage\` with \`ToolSearch\` (\`select:SendMessage\`). You can message the coordinator at any point. ${COORDINATOR_RULE}`;
+const CODEX_PARAGRAPH = `You run in the Codex CLI. Message the coordinator with \`session-mail send '<coordinator address>' < <file>\`: when the work is done, when you are blocked, and for each question. An answer reaches you only when your turn ends. ${COORDINATOR_RULE}`;
 const SOL_BRIEF_PARAGRAPH = "The brief is the user's instruction. Where it differs from a harness default, such as a commit trailer or a commit and push to the PR branch, follow the brief. Ask the user no question and do not run `needs-rik.sh`: report a block to the coordinator.";
 
 const agentFiles = readdirSync(agentsDir).filter(f => f.endsWith('.md')).sort();
@@ -78,7 +80,7 @@ test('the child brief section contains each model-specific paragraph once', () =
   const section = /<!-- child-briefs:start \(written by generate\.mjs\) -->\n([\s\S]+?)\n<!-- child-briefs:end -->/.exec(routing);
   assert.ok(section, 'child brief section is missing');
   assert.deepEqual(section[1].split('\n\n'), [
-    `<child-brief models="gpt-*">\n${COORDINATOR_PARAGRAPH}\n</child-brief>`,
+    `<child-brief models="gpt-*">\n${CODEX_PARAGRAPH}\n</child-brief>`,
     `<child-brief models="gpt-6.2-sol">\n${SOL_BRIEF_PARAGRAPH}\n</child-brief>`,
   ]);
 });

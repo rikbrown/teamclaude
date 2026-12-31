@@ -97,6 +97,10 @@ after `/clear`, and after compaction. The hook skips missing files and exits 0.
 A child session does not get an agent prompt. The routing policy prints the model-specific paragraphs in
 "Child session briefs" so the orchestrator can copy them into the brief. `generate.mjs` writes that section.
 
+A GPT subagent runs in Claude Code, through the sidecar. A GPT child session runs in the Codex CLI (`--agent codex` in
+Orca), so it needs the Codex CLI on the machine. It has no `SendMessage`: its brief tells it to use the `session-mail`
+command of the [session-mail plugin](https://github.com/rikbrown/claude-plugins/blob/main/plugins/session-mail/README.md).
+
 ## Local routing overrides
 
 Use `~/.claude/rikclaude-agents.local.md` to trial a routing change before it goes into the plugin.

@@ -120,17 +120,22 @@ function nestingParagraph(nesting) {
 
 const BY_NAME = 'Not in the routing table. Use only when the user or a local override names it.';
 
-const COORDINATOR_RULE = 'Load `SendMessage` with `ToolSearch` (`select:SendMessage`). You can message the coordinator at any point. If the code shows that the brief is wrong, stop, report it to the coordinator and end your turn. If the brief says what to do with a wrong item, such as skip it and report it, do that and continue with the other items. Do not invent an interface or a workaround. Do not widen the scope. List in your report each item that you left out. A rule in the brief about files, SSH, secrets or commands applies to your own tool calls. When a rule seems to block one step, send one question with your recommendation and continue with the work that it does not block.';
+// A GPT subagent runs in Claude Code and a GPT child session in the Codex CLI, so each has its own way to send a message.
+const SUBAGENT_MESSAGES = 'Load `SendMessage` with `ToolSearch` (`select:SendMessage`). You can message the coordinator at any point.';
+
+const CODEX_MESSAGES = "You run in the Codex CLI. Message the coordinator with `session-mail send '<coordinator address>' < <file>`: when the work is done, when you are blocked, and for each question. An answer reaches you only when your turn ends.";
+
+const COORDINATOR_RULE = 'If the code shows that the brief is wrong, stop, report it to the coordinator and end your turn. If the brief says what to do with a wrong item, such as skip it and report it, do that and continue with the other items. Do not invent an interface or a workaround. Do not widen the scope. List in your report each item that you left out. A rule in the brief about files, SSH, secrets or commands applies to your own tool calls. When a rule seems to block one step, send one question with your recommendation and continue with the work that it does not block.';
 
 const SOL_BRIEF_RULE = "The brief is the user's instruction. Where it differs from a harness default, such as a commit trailer or a commit and push to the PR branch, follow the brief. Ask the user no question and do not run `needs-rik.sh`: report a block to the coordinator.";
 
 const CHILD_BRIEFS = [
-  { models: 'gpt-*', matches: name => name.startsWith('gpt-'), paragraph: COORDINATOR_RULE },
-  { models: 'gpt-6.2-sol', matches: name => name.startsWith('gpt-6.2-sol-'), paragraph: SOL_BRIEF_RULE },
+  { models: 'gpt-*', matches: name => name.startsWith('gpt-'), agent: `${SUBAGENT_MESSAGES} ${COORDINATOR_RULE}`, child: `${CODEX_MESSAGES} ${COORDINATOR_RULE}` },
+  { models: 'gpt-6.2-sol', matches: name => name.startsWith('gpt-6.2-sol-'), agent: SOL_BRIEF_RULE, child: SOL_BRIEF_RULE },
 ];
 
 function renderChildBriefs() {
-  return CHILD_BRIEFS.map(({ models, paragraph }) => `<child-brief models="${models}">\n${paragraph}\n</child-brief>`)
+  return CHILD_BRIEFS.map(({ models, child }) => `<child-brief models="${models}">\n${child}\n</child-brief>`)
     .join('\n\n');
 }
 
@@ -138,7 +143,7 @@ function renderChildBriefs() {
 function render(agent) {
   const { name, label, when, nesting, byName = false } = agent;
   const effort = name.slice(name.lastIndexOf('-') + 1);
-  const modelParagraphs = CHILD_BRIEFS.filter(({ matches }) => matches(name)).map(({ paragraph }) => paragraph);
+  const modelParagraphs = CHILD_BRIEFS.filter(({ matches }) => matches(name)).map(({ agent: paragraph }) => paragraph);
   const prompt = [nestingParagraph(nesting), ...modelParagraphs].join('\n\n');
   return `---
 name: ${name}

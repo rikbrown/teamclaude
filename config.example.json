@@ -1,6 +1,7 @@
 {
   "proxy": {
     "port": 3456,
+    "maxBodyBytes": 67108864,
     "apiKey": "tc-change-me-to-a-secret",
     "clientKeys": [
       { "name": "laptop", "key": "tc-laptop-own-secret" },
@@ -16,13 +17,16 @@
     "drainTimeoutSeconds": 0,
     "cliproxyApi": "off",
     "controlPlane": "client",
-    "usageHistory": false
+    "usageHistory": false,
+    "usageHistorySessions": false
   },
   "upstream": "https://api.anthropic.com",
   "switchThreshold": 0.98,
   "stripOverageHeaders": false,
   "synthesizeQuotaHeaders": false,
   "poolQuotaHeaders": false,
+  "streamFailover": { "hops": 1, "retries": 0, "retryDelaySeconds": 5 },
+  "modelFallback": {},
   "distributeSessions": false,
   "compactBeforeSwitch": false,
   "persistSessionAffinity": false,
@@ -34,10 +38,15 @@
   "quotaProbeSeconds": 0,
   "quotaBarStretch": true,
   "autoUpdate": true,
+  "pnpmMinimumReleaseAge": "inherit",
+  "runStatusLine": false,
   "autoRedeemResets": false,
   "autoRedeemMinDaysToReset": 0,
   "autoRedeemMaxShare": 1,
   "autoRedeemMaxPerDay": 0,
+  "autoRedeemExpiringMinutes": 0,
+  "autoRedeemExpiringAnyUsage": false,
+  "autoRedeemExpiringTiming": "window",
   "expiryRouting": {
     "enabled": false,
     "tolerance": 1.5,
@@ -56,6 +65,10 @@
     "accounts": [
       { "name": "personal", "command": ["agy", "usage", "--json"] }
     ]
+  },
+  "encryption": {
+    "enabled": false,
+    "keyCommand": ["/usr/bin/security", "find-generic-password", "-a", "teamclaude", "-s", "teamclaude-config-key", "-w"]
   },
   "accounts": [
     {
@@ -130,5 +143,16 @@
     "checkUrl": "https://api.ipify.org",
     "ttlSeconds": 30,
     "holdSeconds": 120
+  },
+  "localAI": {
+    "enabled": false,
+    "version": "latest",
+    "models": {
+      "qwen": "Qwen/Qwen3-8B-GGUF:Q4_K_M",
+      "flux": { "source": "black-forest-labs/FLUX.1-schnell", "options": { "kind": "image" } }
+    },
+    "imageModel": "flux",
+    "idleShutdownMinutes": 30,
+    "autoStart": true
   }
 }

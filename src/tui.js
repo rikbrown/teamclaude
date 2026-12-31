@@ -1,6 +1,6 @@
 import { createWriteStream } from 'node:fs';
 import { RESET_OPEN_TTL_MS } from './reset-readings.js';
-import { gatingUtilization, familyLabel, heldFamilyRefusals } from './model.js';
+import { gatingUtilization, familyLabel, heldFamilyRefusals, backendWindowsOver } from './model.js';
 import { importCredentials, fetchProfile, formatMoney } from './oauth.js';
 import {
   sameIdentity,
@@ -11,10 +11,10 @@ import {
   oauthIdentityFields,
 } from './identity.js';
 import { configIndexFor, managerAccountFor, markAccountRemoved, markAccountAdded } from './account-pairing.js';
-import { PROVIDERS, providerOf, isSubscriptionAccount, upstreamFor } from './provider.js';
+import { PROVIDERS, providerOf, isSubscriptionAccount, upstreamFor, canBillPastPlan } from './provider.js';
 import { mintAccountId } from './account-id.js';
 import { ACCOUNT_REFUSAL_CODES } from './account-refusal.js';
-import { formatPercent, heldFableResets, heldResetCredits, showSessionRow, showWeeklyRow, unavailableLine } from './status-renderer.js';
+import { formatPercent, heldFableResets, heldResetCredits, showSessionRow, showWeeklyRow, unavailableLine, renderAccountDetails } from './status-renderer.js';
 import { cacheUsageLabel, cacheUsageState } from './usage-label.js';
 import { statusLabel } from './error-type.js';
 import { resolveMaxUsage, resolveMaxSpendMinor, switchThresholdDiffs, modelLabel, EFFORT_SEP } from './model.js';
@@ -510,11 +510,11 @@ function creditColor(credit) {
 }
 
 // What a blocked bucket's bar label reads instead of its name: the same width
-// as the label it replaces (`Wk `, `S7`, `F7`), so marking the bar costs the
+// as the label it replaces (`Wk `, `Mon`, `S7`, `F7`), so marking the bar costs the
 // row nothing and the trailing `⊘` tag is only needed for a bar the row does
 // not draw.
 /** @type {Record<string, string>} */
-const BLOCKED_MARKS = { Wk: '⊘Wk', Sonnet: '⊘S', Fable: '⊘F' };
+const BLOCKED_MARKS = { Wk: '⊘Wk', Mon: '⊘Mo', Sonnet: '⊘S', Fable: '⊘F' };
 // The quota key behind each family bar (S7, F7).
 /** @type {Record<string, string>} */
 const FAMILY_BAR_KEYS = { Sonnet: 'unified7dSonnet', Fable: 'unified7dFable' };
@@ -525,6 +525,11 @@ export function blockedFamilies(quota, threshold) {
   // all traffic on it. Naming a family here blamed the wrong bucket (a row at
   // Wk 100% / F7 83% read `⊘ Fable`), so the tag names the bucket instead.
   if (quota.unified7d != null && quota.unified7d >= at('unified7d')) return ['Wk'];
+  // A backend's weekly or monthly window bars every model the same way. Its
+  // five-hour window is the Ses bar's to show, as a unified one is.
+  const backend = backendWindowsOver(quota, at)
+    .flatMap(w => (w.bucket === 'backendWeekly' ? ['Wk'] : w.bucket === 'backendMonthly' ? ['Mon'] : []));
+  if (backend.length) return backend;
   const out = [];
   for (const [label, key] of [['Sonnet', 'unified7dSonnet'], ['Fable', 'unified7dFable']]) {
     if (quota[key] == null) continue;      // family not metered separately here
@@ -744,6 +749,21 @@ function formatReset(resetTs, now = Date.now()) {
   const days = Math.floor(hrs / 24);
   const rh = hrs % 24;
   return rh > 0 ? `${days}d${rh}h` : `${days}d`;
+}
+
+/**
+ * Time until `untilTs` rounded up to one unit (`59m`, `23h`, `31d`), or '' once
+ * it has passed: short enough for a status column.
+ * @param {number|null|undefined} untilTs
+ * @param {number} [now]
+ */
+function coarseWait(untilTs, now = Date.now()) {
+  if (!untilTs || !Number.isFinite(untilTs)) return '';
+  const ms = untilTs - now;
+  if (ms <= 0) return '';
+  if (ms <= 60 * 60_000) return `${Math.ceil(ms / 60_000)}m`;
+  if (ms <= 24 * 60 * 60_000) return `${Math.ceil(ms / (60 * 60_000))}h`;
+  return `${Math.ceil(ms / (24 * 60 * 60_000))}d`;
 }
 
 // Rolling-window lengths for the Claude Max buckets, used to color a bar by
@@ -1055,6 +1075,33 @@ function tailText(s, w) {
  * @property {number} seq
  */
 
+/**
+ * The manage screen (`m`, then an account): what the account is, and the
+ * things an operator does to one account. `details` is the account's block of
+ * `teamclaude status`, re-read every MANAGE_DETAILS_TTL_MS rather than on
+ * every frame, since building a status payload runs the fleet forecast.
+ * @typedef {object} ManagePanel
+ * @property {Record<string, any>} account
+ * @property {number} idx  cursor position among the account's actions
+ * @property {ManageAction | null} confirming  the action awaiting y/N
+ * @property {string[] | null} details
+ * @property {number} detailsAt
+ */
+
+/**
+ * One row of the manage screen. `confirm` is the question asked before `run`,
+ * for a change that spends money; null runs at once.
+ * @typedef {object} ManageAction
+ * @property {string} id
+ * @property {string} label
+ * @property {string} value
+ * @property {string} hint
+ * @property {string | null} confirm
+ * @property {() => unknown} run
+ */
+
+const MANAGE_DETAILS_TTL_MS = 2000;
+
 /** @type {Record<import('./reset-actions.js').ResetGrant['kind'], string>} */
 const RESET_KIND_LABEL = {
   weekly: 'Weekly reset', fable: 'Fable reset', session: 'Session reset', codex: 'Codex reset credit',
@@ -1172,7 +1219,7 @@ export class TUI {
     this.fleetMode = 'split';
     this.pick = null;        // active list picker (routes editor accounts/bucket/color)
     this.pickReturn = 'routes'; // mode to fall back to when the picker closes
-    this.selAction = null;   // switch | steer | remove | toggle | reorder | routing | login | resets
+    this.selAction = null;   // switch | steer | remove | manage | reorder | routing | login
     this.selIdx = 0;
     this.selRoute = null;    // in switch mode: null = global default, else a getRoutes() entry to pin
     this.steerDur = 0;       // in steer mode: index into STEER_PRESETS
@@ -1215,6 +1262,10 @@ export class TUI {
     this._loginSeq = 0;   // numbers each panel's link id, so two logins' links are never one
     /** @type {ResetsPanel | null} */
     this.resetsPanel = null;
+    // The account the manage screen is open on (mode 'manage'), or null. Kept
+    // while its resets or login panel is up, so closing either comes back here.
+    /** @type {ManagePanel | null} */
+    this.manage = null;
   }
 
   // ── lifecycle ──────────────────────────────────────
@@ -1772,6 +1823,7 @@ export class TUI {
       case 'blocklist': this._keyBlocklist(k); break;
       case 'login': this._keyLogin(k); break;
       case 'resets': this._keyResets(k); break;
+      case 'manage': this._keyManage(k); break;
     }
     this.render();
   }
@@ -1801,8 +1853,12 @@ export class TUI {
     // The keys below all edit local state or call out to Anthropic, neither of
     // which attach mode can do — the server owns both.
     else if (this.remote) { /* nothing else is available here */ }
-    else if (k === 'd' && this.am.accounts.length > 0) {
-      this.mode = 'select'; this.selAction = 'toggle'; this.selIdx = this.am.currentIndex; this.selReturn = 'normal';
+    // One account's details and everything done to one account: enable or
+    // disable it, allow extra usage, spend a banked reset, sign in again.
+    else if (k === 'm' && this.am.accounts.length > 0) {
+      const order = this._displayOrder();
+      this.mode = 'select'; this.selAction = 'manage'; this.selReturn = 'normal';
+      this.selIdx = order.includes(this.am.currentIndex) ? this.am.currentIndex : order[0] ?? 0;
     }
     else if (k === 'p' && this.am.accounts.length > 0) { this._doProbe(); }
     // Re-login: an OAuth account whose refresh token upstream has rejected stays
@@ -1816,12 +1872,6 @@ export class TUI {
       this.selIdx = broken ?? order[0] ?? 0;
     }
     else if (k === 'u' && this.onRestart) { this._doRestart(); }
-    else if (k === 'r' && this.resetActions && this.am.accounts.length > 0) {
-      const order = this._displayOrder();
-      const banked = order.find((/** @type {number} */ i) => heldResetCredits(this.am.accounts[i]?.quota) > 0);
-      this.mode = 'select'; this.selAction = 'resets'; this.selReturn = 'normal';
-      this.selIdx = banked ?? order[0] ?? 0;
-    }
     else if (k === 'g') { this.mode = 'settings'; this.setIdx = 0; this._loadSxBalance(); }
   }
 
@@ -1900,16 +1950,6 @@ export class TUI {
     });
 
     fields.push({
-      id: 'throughputMeter',
-      label: 'Throughput',
-      hint: '←→ toggle',
-      value: () => (this.config.throughputMeter === true ? green('on') : gray('off')),
-      left: () => this._toggleThroughputMeter(),
-      right: () => this._toggleThroughputMeter(),
-      enter: () => this._toggleThroughputMeter(),
-    });
-
-    fields.push({
       id: 'quotaBarStretch',
       label: 'Stretch lone bar',
       hint: '←→ toggle',
@@ -1917,6 +1957,16 @@ export class TUI {
       left: () => this._toggleQuotaBarStretch(),
       right: () => this._toggleQuotaBarStretch(),
       enter: () => this._toggleQuotaBarStretch(),
+    });
+
+    fields.push({
+      id: 'throughputMeter',
+      label: 'Throughput',
+      hint: '←→ toggle',
+      value: () => (this.config.throughputMeter === true ? green('on') : gray('off')),
+      left: () => this._toggleThroughputMeter(),
+      right: () => this._toggleThroughputMeter(),
+      enter: () => this._toggleThroughputMeter(),
     });
 
     fields.push({
@@ -1934,16 +1984,8 @@ export class TUI {
       enter: () => this._cycleEventLogging(+1),
     });
 
-    fields.push({
-      id: 'clientMode',
-      label: 'Client mode',
-      hint: '←→ toggle',
-      value: () => (this.config.defaultClientMode === 'base-url' ? yellow('base-url') : green('mitm')),
-      left: () => this._toggleClientMode(),
-      right: () => this._toggleClientMode(),
-      enter: () => this._toggleClientMode(),
-    });
-
+    // In the order _renderSettings draws them: ↑↓ step through this list, so a
+    // field out of place here sends the cursor past its neighbour and back.
     if (this.sessionTitles) {
       fields.push({
         id: 'sessionTitles',
@@ -1955,6 +1997,16 @@ export class TUI {
         enter: () => this._toggleSessionTitles(),
       });
     }
+
+    fields.push({
+      id: 'clientMode',
+      label: 'Client mode',
+      hint: '←→ toggle',
+      value: () => (this.config.defaultClientMode === 'base-url' ? yellow('base-url') : green('mitm')),
+      left: () => this._toggleClientMode(),
+      right: () => this._toggleClientMode(),
+      enter: () => this._toggleClientMode(),
+    });
 
     fields.push({
       id: 'routes',
@@ -2235,12 +2287,8 @@ export class TUI {
         return;
       } else if (this.selAction === 'steer') {
         this._doSteerSelection();
-      } else if (this.selAction === 'toggle') {
-        this._doToggleDisabled(this.selIdx);
-      } else if (this.selAction === 'resets') {
-        // A non-OAuth row has nothing to read. Keep the picker open so another
-        // account can be chosen instead of falling through to remove/close.
-        this._openResets(this.selIdx);
+      } else if (this.selAction === 'manage') {
+        this._openManage(this.selIdx);
         return;
       } else if (this.selAction === 'login') {
         this._doLogin(this.selIdx);
@@ -2505,6 +2553,11 @@ export class TUI {
     }
   }
 
+  /** An account's quota with each window's reset as its end. @param {any} a */
+  _quotaOf(a) {
+    return this.am.quotaView?.(a) ?? a.quota ?? {};
+  }
+
   // ── account operations ─────────────────────────────
 
   // On-demand fleet-wide quota refresh (the `p` key): probe every OAuth
@@ -2614,7 +2667,7 @@ export class TUI {
     if (!this.login) return;
     this._loginTimerOff(this.login);
     this.login = null;
-    if (this.mode === 'login') this.mode = 'normal';
+    if (this.mode === 'login') this._leavePanel();
     this._writeTerminal(PASTE_OFF);
   }
 
@@ -2645,7 +2698,7 @@ export class TUI {
     if (this.remote || !this.resetActions) return;
     const account = this.am.accounts[idx];
     if (!account) { this._addLog('That account is no longer listed'); return; }
-    if (account.type !== 'oauth' || (providerOf(account) !== 'codex' && account.upstream)) {
+    if (!this._holdsResets(account)) {
       this._addLog(`"${safeLine(account.name, 64)}" is not an OAuth Claude or Codex account`);
       return;
     }
@@ -2657,7 +2710,252 @@ export class TUI {
   _closeResets() {
     if (this.resetsPanel) this.resetsPanel.seq++;
     this.resetsPanel = null;
-    if (this.mode === 'resets') this.mode = 'normal';
+    if (this.mode === 'resets') this._leavePanel();
+  }
+
+  /** Whether `account` is of a kind that can hold banked resets at all: an
+   *  OAuth Claude or Codex login, not an API key or a third-party backend.
+   *  @param {Record<string, any>} account */
+  _holdsResets(account) {
+    return account.type === 'oauth' && (providerOf(account) === 'codex' || !account.upstream);
+  }
+
+  /** Where a closing resets or login panel goes: back to the manage screen it
+   *  was opened from while that account is still listed, else the dashboard. */
+  _leavePanel() {
+    const panel = this.manage;
+    if (panel && this.am.accounts.includes(panel.account)) {
+      panel.confirming = null;
+      panel.detailsAt = 0;
+      this.mode = 'manage';
+    } else {
+      this.manage = null;
+      this.mode = 'normal';
+    }
+  }
+
+  // ── manage screen ──────────────────────────────────
+
+  /** @param {number} idx  a manager index */
+  _openManage(idx) {
+    if (this.remote) return;
+    const account = this.am.accounts[idx];
+    if (!account) { this.mode = 'normal'; this._addLog('That account is no longer listed'); return; }
+    this.manage = { account, idx: 0, confirming: null, details: null, detailsAt: 0 };
+    this.mode = 'manage';
+  }
+
+  /** Back to the dashboard, not to the account picker: leaving the screen
+   *  means the operator is done with the account, and a picker left open
+   *  would take the next keys as another choice. */
+  _closeManage() {
+    this.manage = null;
+    this.mode = 'normal';
+  }
+
+  /**
+   * The rows of the manage screen for `account`, top to bottom. Built on each
+   * key and each frame from the account as it stands, so a row's value and
+   * what Enter does to it cannot drift apart. A row is listed only when it
+   * applies: extra usage on a subscription login, resets where one can be
+   * held, sign-in on an OAuth account.
+   * @param {Record<string, any>} account
+   * @returns {ManageAction[]}
+   */
+  _manageActions(account) {
+    const idx = this.am.accounts.indexOf(account);
+    // Cut short so a question still ends in its y/N on an 80-column footer.
+    const name = safeLine(account.name, 28);
+    /** @type {ManageAction[]} */
+    const actions = [{
+      id: 'enabled',
+      label: 'Enabled',
+      value: account.disabled ? red('no') : green('yes'),
+      hint: account.disabled ? 'out of rotation until enabled' : 'in rotation',
+      confirm: null,
+      run: () => this._doToggleDisabled(idx),
+    }];
+    if (canBillPastPlan(account)) {
+      const paid = providerOf(account) === 'codex' ? 'ChatGPT credits' : 'paid extra usage';
+      const allowed = account.allowExtraUsage === true;
+      actions.push({
+        id: 'extraUsage',
+        label: 'Extra usage',
+        value: allowed ? yellow('allowed') : gray('off'),
+        hint: `serve past plan limits on ${paid} once the pool is spent`,
+        confirm: allowed ? null : `Spend ${paid} on "${name}" past its plan limits? y/N`,
+        run: () => this._doSetExtraUsage(idx, 'allowExtraUsage', !allowed),
+      });
+      if (allowed) {
+        const preferred = account.preferExtraUsage === true;
+        actions.push({
+          id: 'preferExtraUsage',
+          label: 'Prefer it',
+          value: preferred ? yellow('yes') : gray('no'),
+          hint: 'use it before API accounts and backends that still have capacity',
+          confirm: preferred ? null : `Spend ${paid} on "${name}" before API capacity? y/N`,
+          run: () => this._doSetExtraUsage(idx, 'preferExtraUsage', !preferred),
+        });
+      }
+    }
+    if (this.resetActions && this._holdsResets(account)) {
+      const held = heldResetCredits(account.quota);
+      actions.push({
+        id: 'resets',
+        label: 'Resets',
+        value: held > 0 ? cyan(`${held} held`) : gray('none seen'),
+        hint: 'read the banked resets and spend one',
+        confirm: null,
+        run: () => this._openResets(idx),
+      });
+    }
+    if (this.loginAccount && account.type === 'oauth') {
+      actions.push({
+        id: 'login',
+        label: 'Sign in',
+        value: account.status === 'error' ? red('needed') : gray('signed in'),
+        hint: 'sign in again via browser',
+        confirm: null,
+        run: () => this._doLogin(idx),
+      });
+    }
+    return actions;
+  }
+
+  /** @param {string} k */
+  _keyManage(k) {
+    const panel = this.manage;
+    if (!panel) { this.mode = 'normal'; return; }
+    // The list is reloaded under an open screen (R, a login, another process).
+    if (!this.am.accounts.includes(panel.account)) {
+      this.manage = null; this.mode = 'normal';
+      this._addLog('That account is no longer listed');
+      return;
+    }
+    if (panel.confirming) {
+      const action = panel.confirming;
+      panel.confirming = null;
+      if (k === 'y' || k === 'Y') this._runManage(panel, action);
+      return;
+    }
+    if (k === 'esc' || k === 'q') { this._closeManage(); return; }
+    const actions = this._manageActions(panel.account);
+    panel.idx = Math.max(0, Math.min(panel.idx, actions.length - 1));
+    if (k === 'up' || k === 'k') panel.idx = Math.max(0, panel.idx - 1);
+    else if (k === 'down' || k === 'j') panel.idx = Math.min(actions.length - 1, panel.idx + 1);
+    else if (k === 'enter') {
+      const action = actions[panel.idx];
+      if (!action) return;
+      if (action.confirm) panel.confirming = action;
+      else this._runManage(panel, action);
+    }
+  }
+
+  /** Run one manage action, on the keypress itself, and re-read the account's
+   *  details once it settles.
+   *  @param {ManagePanel} panel
+   *  @param {ManageAction} action */
+  _runManage(panel, action) {
+    const failed = (/** @type {any} */ e) => {
+      this._addLog(`${action.label} failed on "${safeLine(panel.account.name, 64)}": ${safeLine(e?.message || String(e), 240)}`);
+    };
+    /** @type {unknown} */
+    let result;
+    try { result = action.run(); } catch (e) { failed(e); }
+    Promise.resolve(result).catch(failed).then(() => {
+      panel.detailsAt = 0;
+      if (this.running) this.render();
+    });
+  }
+
+  /**
+   * Turn the extra-usage opt-in (or its preference) on or off for one account:
+   * on its config entry, as an explicit boolean so the save overrides the row
+   * on disk, and on the running account through the test startup and a reload
+   * use. Turning the opt-in off turns the preference off with it.
+   * @param {number} idx  a manager index
+   * @param {'allowExtraUsage'|'preferExtraUsage'} key
+   * @param {boolean} next
+   */
+  async _doSetExtraUsage(idx, key, next) {
+    const acct = this.am.accounts[idx];
+    if (!acct) return;
+    const name = safeLine(acct.name, 64);
+    const cfgIdx = configIndexFor(this.config.accounts, this.am.accounts, idx);
+    const entry = cfgIdx >= 0 ? this.config.accounts[cfgIdx] : null;
+    if (!entry) { this._addLog(`"${name}" has no config entry to save that on`); return; }
+    const before = {
+      had: ['allowExtraUsage', 'preferExtraUsage'].filter(f => f in entry),
+      allow: entry.allowExtraUsage, prefer: entry.preferExtraUsage,
+      liveAllow: acct.allowExtraUsage, livePrefer: acct.preferExtraUsage,
+    };
+    const apply = () => {
+      acct.allowExtraUsage = entry.allowExtraUsage === true && canBillPastPlan(acct);
+      acct.preferExtraUsage = acct.allowExtraUsage && entry.preferExtraUsage === true;
+    };
+    entry[key] = next;
+    if (key === 'allowExtraUsage' && !next) entry.preferExtraUsage = false;
+    apply();
+    const saved = await this._saveSetting('extra usage', () => {
+      if (before.had.includes('allowExtraUsage')) entry.allowExtraUsage = before.allow; else delete entry.allowExtraUsage;
+      if (before.had.includes('preferExtraUsage')) entry.preferExtraUsage = before.prefer; else delete entry.preferExtraUsage;
+      acct.allowExtraUsage = before.liveAllow;
+      acct.preferExtraUsage = before.livePrefer;
+    });
+    if (!saved) return;
+    this._addLog(key === 'allowExtraUsage'
+      ? `${next ? 'Allowed' : 'Disallowed'} extra usage on "${name}"`
+      : `Extra usage on "${name}" is ${next ? 'now preferred over API capacity' : 'no longer preferred'}`);
+  }
+
+  /**
+   * The manage screen, drawn where the account rows go: the actions, then the
+   * account's block of `teamclaude status`.
+   * @param {number} W
+   * @returns {string[]}
+   */
+  _manageLines(W) {
+    const panel = this.manage;
+    if (!panel) return [];
+    const account = panel.account;
+    const brand = PROVIDERS[providerOf(account)]?.label || '';
+    const lines = ['', truncate(` ${bold(`Manage — ${safeLine(account.name, 64)}`)}${brand ? dim(` · ${brand}`) : ''}`, Math.max(0, W - 1)), ''];
+    const actions = this._manageActions(account);
+    panel.idx = Math.max(0, Math.min(panel.idx, actions.length - 1));
+    const labelW = Math.max(...actions.map(a => a.label.length));
+    const valueW = Math.max(...actions.map(a => vw(a.value)));
+    actions.forEach((action, i) => {
+      const selected = i === panel.idx;
+      const label = action.label.padEnd(labelW);
+      const value = action.value + ' '.repeat(valueW - vw(action.value));
+      lines.push(truncate(` ${selected ? cyan('▸') : ' '} ${selected ? bold(label) : label}  ${value}  ${dim(action.hint)}`, Math.max(0, W - 1)));
+    });
+    const details = this._manageDetails(panel);
+    if (details.length) {
+      lines.push('');
+      for (const line of details) lines.push(truncate(` ${line}`, Math.max(0, W - 1)));
+    }
+    return lines;
+  }
+
+  /** The account's status block, cached for MANAGE_DETAILS_TTL_MS. Empty when
+   *  the account manager cannot build a status payload.
+   *  @param {ManagePanel} panel
+   *  @returns {string[]} */
+  _manageDetails(panel) {
+    const now = Date.now();
+    if (panel.details && now - panel.detailsAt < MANAGE_DETAILS_TTL_MS) return panel.details;
+    panel.detailsAt = now;
+    panel.details = [];
+    if (typeof this.am.getStatus !== 'function') return panel.details;
+    try {
+      const status = this.am.getStatus();
+      const row = status?.accounts?.[this.am.accounts.indexOf(panel.account)];
+      if (row) panel.details = renderAccountDetails(status, row, { color: true, now });
+    } catch (/** @type {any} */ e) {
+      panel.details = [dim(`details unavailable: ${safeLine(e?.message || String(e), 120)}`)];
+    }
+    return panel.details;
   }
 
   /** @param {ResetsPanel} panel
@@ -3473,6 +3771,8 @@ export class TUI {
       links = panel.links;
     } else if (view === 'resets') {
       lines.push(...this._resetsLines(W));
+    } else if (view === 'manage') {
+      lines.push(...this._manageLines(W));
     } else if (this.am.accounts.length === 0) {
       lines.push('');
       // Attach mode cannot add an account, and pointing at a key that does
@@ -3875,13 +4175,18 @@ export class TUI {
       // leaves undrawn: nothing when every bar is drawn, the families once
       // their bars go, and the weekly too on a one-bar row that starts at Ses.
       // The weekly bar is drawn wherever _renderAcct draws it: first on a list
-      // or row without a session window, else second when two bars fit.
+      // or row without a session window, else second when two bars fit. A
+      // backend's month takes the weekly slot when it has no weekly window,
+      // and is a column of its own, budgeted like a family bar, when it does.
       const tagWFor = (/** @type {boolean} */ familyBars, /** @type {boolean} */ twoBars) => members.reduce((w, a) => {
-        const names = barredFamilies(a, key => this.am.thresholdFor(key, a))
-          .filter(n => !(n === 'Wk' ? !shortBar || !showSessionRow(a.quota) || twoBars
+        const weeklyDrawn = !shortBar || !showSessionRow(a.quota) || twoBars;
+        const monthInWkSlot = a.quota.unified7d == null && bwLive(a.quota.backend?.windows?.weekly) == null;
+        const names = barredFamilies(a, this._limFor(a))
+          .filter(n => !(n === 'Wk' ? weeklyDrawn
+            : n === 'Mon' ? (monthInWkSlot ? weeklyDrawn : familyBars)
             // A family bar is drawn only once its bucket is reported, and a
             // family with no bar of its own (Opus, a refused one) never is.
-            : familyBars && a.quota[FAMILY_BAR_KEYS[n]] != null));
+              : familyBars && a.quota[FAMILY_BAR_KEYS[n]] != null));
         return names.length ? Math.max(w, 4 + vw(names.join(' '))) : w;
       }, 0);
       // Same rule for the money tag (`$`, or the billed amount with its `/cap`):
@@ -4010,7 +4315,7 @@ export class TUI {
 
     // The single account each secondary bucket currently routes to (null = none
     // can serve it right now). Marked next to that account's F7/S7 bar — the
-    // secondary-quota analogue of ► marking the default route's current account.
+    // secondary-quota analogue of ► marking the default target.
     const familyTarget = {
       fable: anyFable && !measure ? this.am.previewRouteIndex('claude-fable-5') : null,
       sonnet: anySonnet && !measure ? this.am.previewRouteIndex('claude-sonnet-4-6') : null,
@@ -4280,8 +4585,8 @@ export class TUI {
         // row IS, so no sort and no number the operator set crosses it.
         if (px !== py) return px - py;
         if (resetOf) {
-          const tx = resetRank(resetOf(this.am.accounts[x].quota || {}), now);
-          const ty = resetRank(resetOf(this.am.accounts[y].quota || {}), now);
+          const tx = resetRank(resetOf(this._quotaOf(this.am.accounts[x])), now);
+          const ty = resetRank(resetOf(this._quotaOf(this.am.accounts[y])), now);
           if (tx !== ty) return tx < ty ? -1 : 1; // Infinity - Infinity is NaN, so compare
         }
         const rx = listRank(this.am.accounts[x]);
@@ -4560,15 +4865,42 @@ export class TUI {
     return this._displayOrder({ arranged: true });
   }
 
-  /** The rows that carry ►: the cursor, or in a mixed pool each provider's current
-   *  account, since `currentIndex` only names the pool that moved last. */
+  /** Where each of the account's bars stops: the bar reddens there and its
+   *  bucket is marked blocked, and the row budget reserves the marks by it.
+   *
+   *  The live routing threshold, so a bucket the rotation already refuses to
+   *  use reads red however healthy its pace looks. Each bar reddens at ITS
+   *  bucket's threshold (a per-bucket table may set the weekly one lower than
+   *  the 5-hour one), further overridden by THIS account's own switchThreshold
+   *  (#409) when it has one; the attach-mode manager mirrors
+   *  thresholdFor(bucket, account), so both dashboards agree with the gate.
+   *
+   *  A per-account cap (accounts[].maxUsage) is the lower ceiling when it is
+   *  set, and it is the harder one — past it the account is sent nothing at
+   *  all. Reddening at the cap keeps the bar honest about where this account
+   *  actually stops. Read straight off the account so the attached dashboard,
+   *  which has the payload but no AccountManager, agrees with the server.
+   *  @param {any} a */
+  _limFor(a) {
+    const thFor = (/** @type {string} */ k) => (typeof this.am.thresholdFor === 'function' ? this.am.thresholdFor(k, a) : this.am.switchThreshold);
+    return (/** @type {string} */ k) => {
+      const cap = resolveMaxUsage(a.maxUsage, k);
+      const th = thFor(k);
+      return cap == null ? th : (typeof th === 'number' ? Math.min(th, cap) : cap);
+    };
+  }
+
+  /** The rows that carry ►: each provider's default target, where a request no
+   *  route claims lands. Not the cursor, which stays on a current account that
+   *  is blocked or outranked, except while that account serves as the
+   *  extra-usage fallback and there is no target. A pool nothing can serve has
+   *  no marker. */
   _currentRows() {
     const providers = new Set(this.am.accounts.map((/** @type {any} */ a) => providerOf(a)));
-    if (providers.size < 2) return new Set([this.am.currentIndex]);
     /** @type {Set<number>} */
     const rows = new Set();
     for (const provider of providers) {
-      const idx = this.am.currentIndexFor(provider);
+      const idx = this.am.defaultIndexFor(provider) ?? this.am.fallbackIndexFor(provider);
       if (idx != null) rows.add(idx);
     }
     return rows;
@@ -4586,7 +4918,7 @@ export class TUI {
     // will land — and the row start keeps a dim `>` so the row stays easy to
     // find. The move only happens when the row draws that bar; a row without
     // it keeps the cursor at the start, since there is nothing to point at.
-    const q = a.quota;
+    const q = this._quotaOf(a);
     const selFamily = isSel && this.selAction === 'switch' && this.selRoute ? routeFamily(this.selRoute) : null;
     const barShown = fam => showBoth && showFamily && q[fam === 'fable' ? 'unified7dFable' : 'unified7dSonnet'] != null;
     const cursorAt = selFamily && barShown(selFamily) ? selFamily : null;
@@ -4657,6 +4989,12 @@ export class TUI {
       const until = typeof a.entitlementDeniedUntil === 'string' ? Date.parse(a.entitlementDeniedUntil) : a.entitlementDeniedUntil;
       const left = formatReset(until);
       status = yellow(left ? `denied ${left}` : 'denied');
+    } else if (barred === 'billing') {
+      // `bill` and the wait in one unit, to fit the ten-wide column: a credit
+      // hold runs to the cycle's renewal, weeks out (markBillingRejected).
+      const until = typeof a.billingRejectedUntil === 'string' ? Date.parse(a.billingRejectedUntil) : a.billingRejectedUntil;
+      const left = coarseWait(until);
+      status = yellow(left ? `bill ${left}` : 'billing');
     } else if (typeof barred === 'string' && /capped$/.test(barred)) {
       status = yellow('capped');
     } else if (barred === 'cordoned') {
@@ -4689,8 +5027,7 @@ export class TUI {
     const credit = category === 'metered' ? this._credit(a) : null;
     if (category !== 'metered') {
       // A third-party backend has no unified readings; its probed windows fill
-      // the same slots. No threshold: rotation gates nothing on a backend, so
-      // its bars never redden at one.
+      // the same slots.
       r1 = q.unified5h ?? backendWindows?.fiveHour?.utilization ?? null;
       r2 = q.unified7d ?? backendWindows?.weekly?.utilization ?? null;
       t1 = q.unified5hReset ?? backendWindows?.fiveHour?.resetAt ?? null;
@@ -4717,30 +5054,17 @@ export class TUI {
       t2 = t1;
     }
 
-    // The live routing threshold, so a bucket the rotation already refuses to
-    // use reads red however healthy its pace looks.
-    // Each bar reddens at ITS bucket's threshold (a per-bucket table may set
-    // the weekly one lower than the 5-hour one), further overridden by THIS
-    // account's own switchThreshold (#409) when it has one; the attach-mode
-    // manager mirrors thresholdFor(bucket, account), so both dashboards agree
-    // with the gate.
-    const thFor = (k) => (typeof this.am.thresholdFor === 'function' ? this.am.thresholdFor(k, a) : this.am.switchThreshold);
-    // A per-account cap (accounts[].maxUsage) is the lower ceiling when it is
-    // set, and it is the harder one — past it the account is sent nothing at
-    // all. Reddening at the cap keeps the bar honest about where this account
-    // actually stops. Read straight off the account so the attached dashboard,
-    // which has the payload but no AccountManager, agrees with the server.
-    const limFor = (k) => {
-      const cap = resolveMaxUsage(a.maxUsage, k);
-      const th = thFor(k);
-      return cap == null ? th : (typeof th === 'number' ? Math.min(th, cap) : cap);
-    };
-    // Per slot, not per row: a slot filled from a backend window carries no
-    // threshold (rotation gates nothing on it), whatever its neighbour holds.
+    const limFor = this._limFor(a);
+    // Per slot, not per row: a slot filled from a backend window reddens at the
+    // limit of the bucket it answers to (backendWindowsOver), and only while
+    // the window has a reset clock, without which nothing gates on it.
+    const backendLim = (/** @type {any} */ w, /** @type {string} */ key) => (w?.resetAt != null ? limFor(key) : null);
     const r1Backend = q.unified5h == null && backendWindows?.fiveHour != null;
     const r2Backend = q.unified7d == null && backendWindows?.weekly != null;
-    let th1 = r1Backend ? null : limFor(r1 === q.unified5h ? 'unified5h' : 'tokens');
-    const th2 = (r2Backend || r2BackendMonthly) ? null : limFor(r2 === q.unified7d ? 'unified7d' : 'requests');
+    let th1 = r1Backend ? backendLim(backendWindows?.fiveHour, 'unified5h') : limFor(r1 === q.unified5h ? 'unified5h' : 'tokens');
+    const th2 = r2Backend ? backendLim(backendWindows?.weekly, 'unified7d')
+      : r2BackendMonthly ? backendLim(backendWindows?.monthly, 'unified7d')
+        : limFor(r2 === q.unified7d ? 'unified7d' : 'requests');
 
     // A list with no five-hour window to draw (see _listLayout) starts the row
     // at the weekly bar.
@@ -4799,7 +5123,7 @@ export class TUI {
       marked.add(bucket);
       return red(BLOCKED_MARKS[bucket]);
     };
-    const slotLabel = (/** @type {string} */ label) => (label === 'Wk ' ? mark('Wk', label) : label);
+    const slotLabel = (/** @type {string} */ label) => (label === 'Wk ' ? mark('Wk', label) : label === 'Mon' ? mark('Mon', label) : label);
 
     const firstCell = unstretched && weeklyOnly ? blankCell : `${slotLabel(l1)} ${bar(r1, bw1, t1, w1, th1, pctInBar)}`;
     let line = ` ${sel}${cur}${steer}${startSlot}${name} ${type}${status} ${firstCell}`;
@@ -4812,7 +5136,7 @@ export class TUI {
       // A backend's monthly window has no unified slot; it draws its own bar
       // and is budgeted as a family column, like S7/F7.
       if (showFamily && backendWindows?.monthly != null && l2 !== 'Mon') {
-        line += `  Mon ${bar(backendWindows.monthly.utilization, bw, backendWindows.monthly.resetAt, MONTH_MS, null, pctInBar)}`;
+        line += `  ${mark('Mon', 'Mon')} ${bar(backendWindows.monthly.utilization, bw, backendWindows.monthly.resetAt, MONTH_MS, backendLim(backendWindows.monthly, 'unified7d'), pctInBar)}`;
       }
       // Sonnet weekly bar — only shown when the usage probe has populated it. A
       // leading ► (in place of a padding space) marks a Sonnet route on this account.
@@ -5357,7 +5681,7 @@ export class TUI {
         const fleet = `${bold('f')}leet`;
         return this.remote
           ? ` ${bold('s')}witch  s${bold('t')}eer  ${bold('R')}eload  ${fleet}  ${bold('q')}uit`
-          : ` ${bold('s')}witch  s${bold('t')}eer  ${bold('d')}isable  ${this.loginAccount ? `${bold('l')}ogin  ` : ''}${this.resetActions && this.am.accounts.length > 0 ? `${bold('r')}esets  ` : ''}${bold('p')}robe quota  ${bold('R')}eload  ${fleet}${this.onRestart ? `  ${bold('u')}pdate` : ''}  ${bold('g')} settings  ${bold('q')}uit`;
+          : ` ${bold('s')}witch  s${bold('t')}eer  ${this.am.accounts.length > 0 ? `${bold('m')}anage  ` : ''}${this.loginAccount ? `${bold('l')}ogin  ` : ''}${bold('p')}robe quota  ${bold('R')}eload  ${fleet}${this.onRestart ? `  ${bold('u')}pdate` : ''}  ${bold('g')} settings  ${bold('q')}uit`;
       }
       case 'settings':
         return ` ${dim('↑↓')} navigate  ${dim('←→')} change  ${bold('Enter')} edit  ${bold('Esc')} back`;
@@ -5402,14 +5726,13 @@ export class TUI {
         if (this.selAction === 'reorder') {
           return ` ${dim('↑↓')} select  ${dim('←→')} move  ${bold('Enter')}/${bold('Esc')} done`;
         }
-        if (this.selAction === 'resets') {
-          return ` ${dim('↑↓')} select  ${bold('Enter')} resets  ${bold('Esc')} cancel`;
+        if (this.selAction === 'manage') {
+          return ` ${dim('↑↓')} select  ${bold('Enter')} manage  ${bold('Esc')} cancel`;
         }
         if (this.selAction === 'login') {
           return ` ${dim('↑↓')} select  ${bold('Enter')} sign in via browser  ${bold('Esc')} cancel`;
         }
-        const act = this.selAction === 'toggle' ? 'enable/disable'
-          : this.selAction === 'routing' ? 'set its proxy' : 'remove';
+        const act = this.selAction === 'routing' ? 'set its proxy' : 'remove';
         return ` ${dim('↑↓')} select  ${bold('Enter')} ${act}  ${bold('Esc')} cancel`;
       }
       case 'add':
@@ -5429,6 +5752,13 @@ export class TUI {
           return yellow(bold(truncate(` ${prefix}${name}${suffix}${warnings}`, W)));
         }
         return ` ${dim('↑↓')} move  ${bold('Enter')} spend  ${bold('r')} re-read  ${bold('Esc')} close`;
+      }
+      case 'manage': {
+        const panel = this.manage;
+        if (panel?.confirming?.confirm) {
+          return yellow(bold(truncate(` ${panel.confirming.confirm}`, process.stdout.columns || 80)));
+        }
+        return ` ${dim('↑↓')} move  ${bold('Enter')} change  ${bold('Esc')} back`;
       }
       case 'login': {
         // `c` is only a key while the field is empty (see _keyLogin), so it

@@ -40,11 +40,12 @@ It sits between the coding agent and the provider's API, holds several accounts,
 Node.js 20+ required.
 
 ```bash
-npm install -g @rikcodes/teamclaude
+npm install -g @rikcodes/teamclaude    # or: pnpm add -g @rikcodes/teamclaude
 
 teamclaude login     # browser OAuth, run it once per account
 teamclaude server    # start the proxy, shows the TUI
 teamclaude run       # in another terminal: Claude Code through the proxy
+teamclaude run --codex  # or the Codex CLI, on the pool's Codex accounts
 ```
 
 Already logged into Claude Code? `teamclaude import` takes its credentials instead of a fresh OAuth round. A container image is on GHCR — see [Running in a container](docs/usage.md#running-in-a-container). API keys, and one email holding accounts in several orgs, are covered in [docs/accounts.md](docs/accounts.md).
@@ -60,7 +61,7 @@ Already logged into Claude Code? `teamclaude import` takes its credentials inste
 - Catches hardcoded `api.anthropic.com` endpoints (the Claude Design MCP, for one) through a local MITM forward proxy, not only what `ANTHROPIC_BASE_URL` covers.
 - Holds the request open until quota resets instead of returning 429 when every account is spent, so an unattended run finishes on its own (`holdSeconds`, off by default).
 - Steers new conversations to one account for a while (`teamclaude steer`, or `t` in the TUI) and leaves the running ones where their prompt caches are, so one account's week can be spent first. With `--redeem` it then spends that account's banked reset, once.
-- Optionally leans on accounts with Anthropic's paid extra usage once every account is out of free quota, instead of returning 429 (`allowExtraUsage`, off by default — it bills real money). Quota between the switch threshold and 100% is used first, on any account; billing starts only when none is left, and stops as soon as a window resets.
+- Optionally leans on accounts with Anthropic's paid extra usage once every account is out of free quota, instead of returning 429 (`allowExtraUsage`, off by default — it bills real money). On a Codex account the same setting draws on its ChatGPT credits. Quota between the switch threshold and 100% is used first, on any account; billing starts only when none is left, and stops as soon as a window resets.
 - Separately opts subscriptions into using remaining included quota and then paid usage credits before lower-priority API capacity (`preferExtraUsage`, alongside `allowExtraUsage`). Manual subscription switches and conversation pins yield to eligible included quota. Eligible route pins, explicit API choices and hard restrictions still apply.
 - Refreshes OAuth tokens before they expire and writes them back to config. Client refreshes pass through untouched.
 - Pools OpenAI Codex subscriptions alongside Claude accounts (experimental): the Codex CLI is routed through the same proxy, by config or transparently through the MITM proxy, and rotates on its own quota.
@@ -83,7 +84,7 @@ teamclaude alias --install   # make plain `claude` go through the proxy
 teamclaude help              # everything else
 ```
 
-In the local TUI, **r** opens the account picker and its **Resets** panel. Choose a banked Claude reset or Codex reset credit, press **Enter** to review the warnings, then **y** to spend it. **r** reads fresh details; **Esc** closes the panel. A spend cannot be undone.
+In the local TUI, **m** opens the account picker; choose an account to see its details, enable or disable it, allow extra usage, or open its **Resets** panel. There, choose a banked Claude reset or Codex reset credit, press **Enter** to review the warnings, then **y** to spend it. **r** reads fresh details; **Esc** closes the panel. A spend cannot be undone.
 
 Full reference, including [TUI keys](docs/usage.md#tui-keyboard-shortcuts): [docs/usage.md](docs/usage.md).
 
@@ -239,8 +240,9 @@ Full details, including what happens to quota on each hop: [Several ChatGPT acco
 | Page | Contents |
 | --- | --- |
 | [Accounts](docs/accounts.md) | OAuth login, import, API keys, multiple orgs, syncing tokens across machines via callback.net, per-account proxy routing, Codex accounts, third-party backends |
-| [Usage](docs/usage.md) | Server and TUI, running Claude Code, shell alias, command reference, browser dashboard, MCP endpoint, CLIProxyAPI-compatible usage API, logging |
+| [Usage](docs/usage.md) | Server and TUI, running Claude Code, shell alias, command reference, browser dashboard, MCP endpoint, CLIProxyAPI-compatible usage API, logging, tools built by others |
 | [VS Code](docs/vscode.md) | The Claude Code extension for VS Code through the proxy: settings, a check, updates |
+| [Local AI](docs/local-ai.md) | Run models on your own machine through a managed oxinfer instance: routing chosen models to it, image generation, speech, embeddings |
 | [Routing](docs/routing.md) | Rotation, the two kinds of 429, storm control, model routes, session spreading, pinning, prompt cache |
 | [Quota](docs/quota.md) | Quota probe, keep-warm, holding on exhaustion |
 | [OpenAI models](docs/openai.md) | Codex sidecar setup, custom model registration, GPT subagents, limitations |

@@ -148,13 +148,24 @@ function headersTimeoutError(ms) {
 // outranks BOTH sx and the fleet upstream proxy: the operator's contract for a
 // routed account is that its traffic never leaves by another path, so every
 // attempt — including a post-429 retry — goes through that account's proxy.
+//
+// `opts.onAdmitted` is called once the request has a socket and is about to be
+// sent, which can be long after the call. The global-fetch path never queues, so
+// it never calls it.
 /** @param {Record<string, any>} [opts] */
 export function upstreamFetch(url, opts = {}, sx = null, useProxy = false) {
-  const { headersTimeoutMs, defaultHeadersTimeoutMs, queueTimeoutMs, routing, ...fetchOpts } = opts;
+  const { headersTimeoutMs, defaultHeadersTimeoutMs, queueTimeoutMs, routing, direct, ...fetchOpts } = opts;
   const timeoutMs = resolveHeadersTimeout(headersTimeoutMs, defaultHeadersTimeoutMs);
   // The admission wait is a per-call option of the node:http paths only; the
   // global-fetch escape hatch is not gated (it has no socket pool to protect).
   const nodeOpts = queueTimeoutMs == null ? fetchOpts : { ...fetchOpts, queueTimeoutMs };
+  // `direct`: a process on this machine (the local-AI instance), reached on
+  // loopback and never through sx, an account's routing proxy or the fleet's
+  // upstream proxy, any of which would carry its key off the machine.
+  if (direct) {
+    const u = new URL(url);
+    return nodeRequest(u, nodeOpts, timeoutMs, { transport: u.protocol === 'http:' ? http : https, agent: u.protocol === 'http:' ? httpAgent : httpsAgent });
+  }
   if (routing) return pooledFetch(url, { ...nodeOpts, routing }, timeoutMs);
   if (sx && useProxy && sx.isProvisioned()) return proxiedFetch(url, nodeOpts, sx, timeoutMs);
   // The global-fetch escape hatch cannot speak CONNECT (that is why the tunnel
@@ -177,6 +188,9 @@ export function upstreamFetch(url, opts = {}, sx = null, useProxy = false) {
  *
  * `opts.routing` pins the call to one account's own egress proxy, which — as on
  * the forwarding path — outranks the fleet proxy for that account.
+ *
+ * A tunneled call waits for admission like a forwarded one, so
+ * `opts.onAdmitted` works as it does in upstreamFetch.
  * @param {string} url
  * @param {Record<string, any>} [opts]
  */
@@ -290,6 +304,7 @@ async function nodeRequest(u, opts, timeoutMs, { transport, agent }) {
     forget();
   };
   try {
+    opts.onAdmitted?.();
     return await sendNodeRequest(u, opts, timeoutMs, { transport, agent }, release);
   } catch (err) { release(); throw err; }
 }

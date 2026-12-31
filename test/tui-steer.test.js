@@ -129,7 +129,7 @@ test('t starts on the steered account, and Enter there clears the steer', () => 
 
 test('the footer offers steer after switch, and the header and the row show the steer', () => {
   const { tui, am } = makeTUI();
-  assert.match(stripAnsi(tui._renderFooter()), /switch {2}steer {2}disable/);
+  assert.match(stripAnsi(tui._renderFooter()), /switch {2}steer {2}manage/);
   assert.doesNotMatch(frame(tui), /steer →|»/);
   quietly(() => am.setSteer(1, { until: Date.now() + 5 * H }));
   const shown = frame(tui);

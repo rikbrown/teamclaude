@@ -25,6 +25,7 @@ function makeTUI() {
     sessionStats() { return { active: 0, known: 0 }; },
     refreshExpiredQuotas() {},
     thresholdFor() { return 0.98; },
+    defaultIndexFor() { return 0; },
   };
   return new TUI({
     accountManager: am, config: { proxy: { port: 1 }, accounts: [], routes: [] }, sx: null,

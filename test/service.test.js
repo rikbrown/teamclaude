@@ -122,6 +122,31 @@ test('the service PATH includes ~/.local/bin when that directory exists', () => 
   assert.equal(dirs.filter(d => d === '/Users/x/.local/bin').length, 1);
 });
 
+// A copy pnpm installed updates itself with pnpm, which refuses every global
+// command unless its global bin directory is on PATH, and which does not live
+// next to `node` the way npm does.
+test('the service PATH carries what pnpm needs for a copy pnpm installed', () => {
+  const home = '/Users/x/Library/pnpm';
+  const entry = `${home}/global/v11/4323d43b/node_modules/@karpeleslab/teamclaude/src/index.js`;
+  const p = servicePath({
+    node: '/opt/homebrew/bin/node', entry, home: '/Users/x', pathEnv: `/usr/bin:${home}/bin:/opt/homebrew/bin`,
+    exists: (d) => [`${home}/bin`, `${home}/bin/pnpm`].includes(d),
+  });
+  const dirs = p.split(':');
+  assert.ok(dirs.includes(`${home}/bin`));
+  assert.ok(dirs.indexOf(`${home}/bin`) < dirs.indexOf('/usr/bin'));
+  assert.equal(dirs.filter(d => d === `${home}/bin`).length, 1);
+  // pnpm from another installer (Homebrew, say): its directory comes along.
+  const brewed = servicePath({
+    node: '/usr/local/bin/node', entry, home: '/Users/x', pathEnv: '/usr/bin:/opt/homebrew/bin',
+    exists: (d) => [`${home}/bin`, '/opt/homebrew/bin/pnpm'].includes(d),
+  }).split(':');
+  assert.ok(brewed.includes(`${home}/bin`) && brewed.includes('/opt/homebrew/bin'));
+  // A copy npm installed gets nothing extra, whatever is on PATH.
+  const npm = servicePath({ node: '/opt/homebrew/bin/node', entry: '/opt/homebrew/bin/teamclaude', home: '/Users/x', pathEnv: `${home}/bin`, exists: () => true });
+  assert.equal(npm.includes('pnpm'), false);
+});
+
 test('the service PATH omits ~/.local/bin when that directory is absent', () => {
   const p = servicePath({
     node: '/usr/bin/node', entry: '/usr/bin/teamclaude',
@@ -139,10 +164,10 @@ test('the LaunchAgent asks for restart-on-exit and headless mode', () => {
   assert.match(plist, /<string>server<\/string>\s*<string>--headless<\/string>/);
   assert.match(plist, /<key>KeepAlive<\/key>\s*<true\/>/);
   assert.match(plist, /<key>RunAtLoad<\/key>\s*<true\/>/);
-  // Standard, not Background: launchd's Background QoS clamp starved the proxy
-  // (status timeouts, seconds of event-loop lag) and an HTTP client cannot lift
-  // it. Not Interactive either — that tier is for processes with a UI.
-  assert.match(plist, /<key>ProcessType<\/key>\s*<string>Standard<\/string>/);
+  // Interactive: Background is QoS-clamped, and Standard is still throttled
+  // below the sessions the proxy serves (see renderLaunchAgent). An HTTP client
+  // cannot lift either.
+  assert.match(plist, /<key>ProcessType<\/key>\s*<string>Interactive<\/string>/);
   assert.match(plist, /<key>PATH<\/key>\s*<string>\/opt\/homebrew\/bin:\/usr\/bin<\/string>/);
 });
 

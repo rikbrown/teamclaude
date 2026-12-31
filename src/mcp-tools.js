@@ -19,6 +19,8 @@ import {
 import { matchAccounts } from './identity.js';
 import { McpError, serveMcp } from './mcp.js';
 import { WEEKLY_BUCKET_KEYS } from './model.js';
+import { providerOf } from './provider.js';
+import { loginExpiry } from './refresh-token-expiry.js';
 import { sanitizeText } from './safe-text.js';
 import { currentVersion } from './updater.js';
 import { upstreamPoolStatus } from './upstream-fetch.js';
@@ -44,6 +46,7 @@ import { PROVIDERS } from './provider.js';
  *   properties?: Record<string, Record<string, any>>,
  *   required?: string[],
  *   write?: boolean,
+ *   raw?: boolean,
  *   auditArgs?: (args: Record<string, any>) => Record<string, any>,
  *   run: (args: Record<string, any>, ctx: ToolContext) => Record<string, any>|Promise<Record<string, any>>,
  * }} Tool `run` throws a ToolFailure or ConfigOpError to refuse with a message
@@ -111,6 +114,13 @@ function fleetStatus({ accountManager, hooks }) {
     accounts: status.accounts.map((a, index) => {
       const quota = Object.fromEntries(Object.entries(a.quota)
         .filter(([, value]) => value != null && !(typeof value === 'object' && Object.keys(value).length === 0)));
+      // The running account, by the index the payload was built in: the
+      // payload carries no `upstream`, which is what marks a third-party
+      // backend's key in an OAuth-typed row (the test the TUI's resets panel
+      // makes). Such a row has no sign-in to lapse.
+      const running = accountManager.accounts[index];
+      const signsIn = a.type === 'oauth' && !(providerOf(running) !== 'codex' && running?.upstream);
+      const loginEnd = loginExpiry(a);
       return {
         // Verbatim, as in /teamclaude/status: these are what a caller hands
         // back to name an account, and the match is exact.
@@ -125,6 +135,11 @@ function fleetStatus({ accountManager, hooks }) {
         cordoned: a.cordoned === true,
         ...(a.cordoned === true ? { cordonRemaining: a.cordonRemaining } : {}),
         status: a.status,
+        // When its login lapses and a new sign-in is due, the date status's
+        // Login row counts down to (ISO time). On every Claude or Codex
+        // sign-in, null when no date is known; an API key or a third-party
+        // backend has no sign-in and no key.
+        ...(signsIn ? { loginExpiresAt: loginEnd == null ? null : new Date(loginEnd).toISOString() } : {}),
         // Already password-masked by the status payload.
         ...(a.routing ? { routing: a.routing } : {}),
         current: index === accountManager.currentIndex,
@@ -172,7 +187,7 @@ const READ_TOOLS = [
   {
     name: 'get_status',
     title: 'Fleet status',
-    description: 'The running proxy at a glance: server version and uptime, the account in use, and for every account its priority, whether it is disabled, whether rotation can use it right now (and why not), its session count, its known quota windows, and for an API-key account with a credit setting the prepaid credit left this cycle (source "admin" is the organization\'s cost report, "local" an estimate from replies through this proxy). When agyUsage is configured, an agyUsage list of Google Antigravity quota readings taken by running the agy CLI (per entry: name, readAt, lastError, and groups with fiveHour and weekly utilization and resetAt); these are watch-only, are not accounts, and cannot be routed to, pinned or switched to.',
+    description: 'The running proxy at a glance: server version and uptime, the account in use, and for every account its priority, whether it is disabled, whether rotation can use it right now (and why not), its session count, its known quota windows, for a subscription login when it lapses and needs a new sign-in (loginExpiresAt, null when no date is known), and for an API-key account with a credit setting the prepaid credit left this cycle (source "admin" is the organization\'s cost report, "local" an estimate from replies through this proxy). When agyUsage is configured, an agyUsage list of Google Antigravity quota readings taken by running the agy CLI (per entry: name, readAt, lastError, and groups with fiveHour and weekly utilization and resetAt); these are watch-only, are not accounts, and cannot be routed to, pinned or switched to.',
     run: (_args, ctx) => fleetStatus(ctx),
   },
   {
@@ -186,6 +201,64 @@ const READ_TOOLS = [
     title: 'Rotation settings',
     description: 'The settings that steer rotation: switch threshold (a 0-1 ratio, or a per-bucket table), session distribution mode, quota probe and keep-warm intervals, the keep-warm schedule, the model routes, the blocked-model patterns, the default client mode, and the MCP access mode.',
     run: (_args, ctx) => tunableSettings(ctx),
+  },
+];
+
+/**
+ * The local-AI tools, listed only while `localAI` is enabled (local-ai.js).
+ * They run inference on the operator's own machine, as /v1/messages does, so
+ * a client key may call them; they change no setting, so they do not wait in
+ * the write queue, whose turn is far shorter than an image takes.
+ * @type {Tool[]}
+ */
+const LOCAL_TOOLS = [
+  {
+    name: 'generate_image',
+    title: 'Generate an image (local AI)',
+    description: 'Generate images on this machine with the local AI image model (localAI.imageModel). Returns the images, and the paths they were saved to under localAI.outputDir. The first request after the model was unloaded waits for it to load, which can take minutes.',
+    properties: {
+      prompt: { type: 'string', description: 'What to draw' },
+      size: { type: 'string', description: 'WIDTHxHEIGHT in pixels, e.g. 1024x1024 (the model\'s default when absent)' },
+      n: { type: 'integer', description: 'How many images, 1 to 4 (default 1)' },
+      seed: { type: 'integer', description: 'Random seed, for a repeatable result' },
+      steps: { type: 'integer', description: 'Denoising steps, 1 to 200 (the model\'s default when absent)' },
+      negative_prompt: { type: 'string', description: 'What to keep out of the image' },
+    },
+    required: ['prompt'],
+    raw: true,
+    run: async (args, { hooks }) => {
+      const localAI = hooks.localAI;
+      if (!localAI?.enabled?.()) throw new ToolFailure('local AI is not enabled on this proxy');
+      const prompt = String(args.prompt);
+      if (!prompt.trim() || prompt.length > 4000) throw new ToolFailure('"prompt" must be 1 to 4000 characters');
+      if (args.size !== undefined && !/^\d{2,4}x\d{2,4}$/.test(args.size)) throw new ToolFailure('"size" must be WIDTHxHEIGHT, e.g. 1024x1024');
+      if (args.n !== undefined && (args.n < 1 || args.n > 4)) throw new ToolFailure('"n" must be 1 to 4');
+      if (args.steps !== undefined && (args.steps < 1 || args.steps > 200)) throw new ToolFailure('"steps" must be 1 to 200');
+      if (args.seed !== undefined && (args.seed < 0 || args.seed > 0xffffffff)) throw new ToolFailure('"seed" must be 0 to 4294967295');
+      if (args.negative_prompt !== undefined && String(args.negative_prompt).length > 2000) throw new ToolFailure('"negative_prompt" must be at most 2000 characters');
+      /** @type {{ model: string, images: Array<{ data: string, mimeType: string, path: string }> }} */
+      let result;
+      try {
+        result = await localAI.generateImage({
+          prompt,
+          size: args.size,
+          n: args.n,
+          seed: args.seed,
+          steps: args.steps,
+          negative_prompt: args.negative_prompt,
+        });
+      } catch (/** @type {any} */ err) {
+        throw new ToolFailure(String(err?.message || err));
+      }
+      const saved = result.images.map((image) => image.path);
+      return {
+        content: [
+          ...result.images.map((image) => ({ type: 'image', data: image.data, mimeType: image.mimeType })),
+          { type: 'text', text: `Generated ${saved.length} image(s) with ${result.model}; saved to: ${saved.join(', ')}` },
+        ],
+        structuredContent: { model: result.model, saved },
+      };
+    },
   },
 ];
 
@@ -633,7 +706,10 @@ function argumentProblem(tool, args) {
  * @returns {import('./mcp.js').ToolSet}
  */
 export function createToolSet(mode, ctx, { writeTimeoutMs = WRITE_TIMEOUT_MS, writeQueueDepth = WRITE_QUEUE_DEPTH } = {}) {
-  const tools = new Map([...READ_TOOLS, ...(mode === 'full' ? WRITE_TOOLS : [])].map(tool => [tool.name, tool]));
+  // The local-AI tools are listed while the config enables local AI, read
+  // when the tool set is built: per MCP request, so a reload shows at once.
+  const localTools = ctx.hooks?.localAI?.enabled?.() ? LOCAL_TOOLS : [];
+  const tools = new Map([...READ_TOOLS, ...localTools, ...(mode === 'full' ? WRITE_TOOLS : [])].map(tool => [tool.name, tool]));
 
   const caller = ctx.client ? sanitizeText(ctx.client) : 'a local caller';
   /** @type {(tool: Tool, args: Record<string, any>, outcome: string) => void} */
@@ -651,6 +727,8 @@ export function createToolSet(mode, ctx, { writeTimeoutMs = WRITE_TIMEOUT_MS, wr
       // line is a record of what happened, not of what was attempted, so a call
       // that was refused or blew up never reads like a change that went through.
       if (tool.write) audit(tool, args, '');
+      // A tool that builds its own MCP result (image content) hands it back as is.
+      if (tool.raw) return value;
       return { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value };
     } catch (err) {
       /** @type {string} */

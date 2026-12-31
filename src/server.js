@@ -11,9 +11,13 @@ import { patchAccountUuid } from './account-uuid-rewrite.js';
 import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
 import { sanitizeContentBlocks, contentBlockTypesToStrip } from './content-block-sanitize.js';
+import { sanitizeTools, toolPrefixesToStrip, stripToolBetas, stripsAdvisorTool } from './tool-sanitize.js';
+import { betaPrefixesFor, stripBetas } from './beta-sanitize.js';
+import { hasExactRequestOrigin } from './dashboard-same-origin.js';
+import { resolveModelFallback, modelFallbackFor, modelFallbackStateFor, modelFallbackHeader, modelFallbackStatus, fallbackBody, lastResortKeepsOwnModel, mayHoldUnboundThinking, bindingBody, THINKING_BINDING_BETA } from './model-fallback.js';
 import { parseRequestModel, parseAdvisorModel, resetClears, refreshHeldUntil } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
-import { TopLevelFieldFinder, familyLabel, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
+import { TopLevelFieldFinder, backendWindowsOver, familyLabel, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
 import { conversationDigest, pinKeyFor } from './conversation.js';
 import { BodyWriter, truncationNote } from './request-log.js';
 import { upstreamFetch, upstreamPoolStatus, resolveHeadersTimeout } from './upstream-fetch.js';
@@ -22,11 +26,12 @@ import { applyAuthHeaders, upstreamFor, rewritesBody, defaultHeadersTimeoutFor, 
 import { matchAccounts } from './identity.js';
 import { tunnelTls } from './sx.js';
 import { createEgressGuard } from './egress-guard.js';
-import { createDrainState, DRAIN_RETRY_AFTER_SECONDS } from './drain.js';
+import { createDrainState, DRAIN_RETRY_AFTER_SECONDS, DRAIN_ERROR_TYPE } from './drain.js';
 import { resolveCompactBeforeSwitch, decideCompactBeforeSwitch, promptTooLongBody } from './compact-before-switch.js';
 import { isRoutingFailure, describeRouting } from './account-routing.js';
 import { safeLine } from './safe-text.js';
 import { isTitleRequest, TitleCapture } from './session-titles.js';
+import { stampLines } from './log-timestamps.js';
 import { oauthAccount as holdsResets } from './reset-actions.js';
 import { upstreamErrorType } from './error-type.js';
 import { forwardRefusal, guardedLookup, FORBIDDEN_FORWARD } from './forward-target.js';
@@ -36,6 +41,7 @@ import { responsesEventUsage, isResponsesBody, normalizeResponsesUsage } from '.
 import { OutputTracker } from './throughput.js';
 import { classificationPath } from './classification-path.js';
 import { serveManagementMcp } from './mcp-tools.js';
+import { isLocalAIPath, serveLocalAIPassthrough } from './local-ai.js';
 import { isCliproxyPath, presentedManagementKey, serveCliproxyApi } from './cliproxy-api.js';
 import { codexSpentWindows, isAccountWideCodexWindow } from './codex-quota.js';
 import { atomicConfigUpdate } from './config.js';
@@ -46,6 +52,7 @@ import { handleUsageRoute } from './usage/routes.js';
 import { resolveSteerUntil, SteerError } from './steer.js';
 import { limitCost } from './anthropic-pricing.js';
 import { clientLimitStatus, limitRefusal, weeklyLimitFor, WeeklyLimiter } from './usage/limits.js';
+import { REQUEST_LOG_NAME_RE, bundleLabel, markLogClosed, markLogOpen, startLogUploader } from './log-upload.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
 
@@ -53,6 +60,16 @@ export const HOP_BY_HOP_HEADERS = new Set([
   'host', 'connection', 'keep-alive', 'transfer-encoding',
   'te', 'trailer', 'upgrade', 'proxy-authorization', 'proxy-authenticate',
 ]);
+
+// Headers added by a reverse proxy in front of teamclaude (Caddy, nginx,
+// Envoy, Tailscale Serve). They describe the inbound hop to this proxy and are
+// consumed here (e.g. isForwardedRequest); forwarding them upstream leaks the
+// operator's internal hostname and client/LAN IP to external providers and
+// undercuts per-account egress routing.
+/** @param {string} name */
+export function isProxyForwardedHeader(name) {
+  return name.startsWith('x-forwarded-') || name === 'x-real-ip' || name === 'forwarded' || name === 'via';
+}
 // Path prefix for the deprecated URL-based account pin (superseded by TC_ACCT).
 const PIN_PREFIX = '/tc-acct/';
 // Stand-in for a request built with no usage store (most tests, and any
@@ -268,6 +285,10 @@ export function formatRateLimitDiagnostic({ reqId, sessionId, account, model, at
 // the idle gap between them (measured), so it is deliberately left alone.
 export const KEEP_ALIVE_TIMEOUT_MS = 120_000;
 
+// How long a local-AI request may wait for its response head: oxinfer loads a
+// model inside the request that first names it, from disk and onto the GPU.
+const LOCAL_AI_HEADERS_TIMEOUT_MS = 30 * 60_000;
+
 /**
  * The structured `error.details.error_code` of an upstream error body, or null.
  * @param {Uint8Array} body
@@ -292,6 +313,20 @@ export function isOAuthEntitlementDenied(body) {
  * @param {Uint8Array} body */
 export function isOAuthScopeInsufficient(body) {
   return upstreamErrorCode(body) === OAUTH_SCOPE_ERROR_CODE;
+}
+
+/** A 401 about the token's scopes, not the credential: "OAuth token lacks a
+ * scope this endpoint accepts". Upstream gives that one as `error.reason`,
+ * not in `error.details` (#795); the 403's `error.details.error_code` is
+ * accepted too, so either shape is read the same.
+ * @param {Uint8Array} body */
+export function isOAuthScope401(body) {
+  try {
+    const error = JSON.parse(Buffer.from(body).toString('utf8'))?.error;
+    return error?.reason === OAUTH_SCOPE_ERROR_CODE || error?.details?.error_code === OAUTH_SCOPE_ERROR_CODE;
+  } catch {
+    return false;
+  }
 }
 
 /** The account-level identity-verification hold: a 403 whose token is valid and
@@ -907,6 +942,7 @@ const CLIENT_KEY_REFUSED_PATHS = new Map([
   ['/teamclaude/priority', 'a client key cannot change accounts'],
   ['/teamclaude/disable', 'a client key cannot change accounts'],
   ['/teamclaude/account-cordon', 'a client key cannot change accounts'],
+  ['/teamclaude/account-remove', 'a client key cannot remove accounts'],
   // Not a config write, but it moves every conversation on the account.
   ['/teamclaude/account-release', 'a client key cannot release pins'],
   // Not a config write, but it names a session and moves it: one tenant must
@@ -923,6 +959,10 @@ const CLIENT_KEY_REFUSED_PATHS = new Map([
   // A read spends the account's usage-request budget; a claim spends a reset.
   ['/teamclaude/resets/read', 'a client key cannot read resets'],
   ['/teamclaude/resets/redeem', 'a client key cannot spend resets'],
+  // A sign-in adds an account to the config, or replaces the tokens of one.
+  ['/teamclaude/login/start', 'a client key cannot add accounts'],
+  ['/teamclaude/login/finish', 'a client key cannot add accounts'],
+  ['/teamclaude/login/cancel', 'a client key cannot add accounts'],
 ]);
 
 // What an inference-scoped key is refused: every route under the control
@@ -986,14 +1026,16 @@ export function usageCallerLabel(client, isLocal, proxyConfig) {
  * @param {any} [sx]
  * @param {any} [clientUsage]
  * @param {any} [dimensionUsage]
- * @param {{ bindHost?: string|null, usageStore?: any, drain?: import('./drain.js').DrainState|null }} [opts]  `bindHost`: the address the caller
+ * @param {{ bindHost?: string|null, usageStore?: any, drain?: import('./drain.js').DrainState|null, logUpload?: boolean }} [opts]  `bindHost`: the address the caller
  *   binds, when it is not `config.proxy.host` (TEAMCLAUDE_HOST overrides it). The
  *   DNS-rebinding Host check accepts that address as naming this machine; given
  *   only the config value, a server bound off-box through the env var refused a
  *   key-less caller naming the very address it listens on (#423). `drain`: the drain state the caller
  *   also holds (drain.js), so a graceful shutdown waits on the same count the listener keeps.
+ *   `logUpload`: bundle and send the request logs instead of keeping them
+ *   (`--log-upload`, see log-upload.js); never read from the config.
  */
-export function createProxyServer(accountManager, config, hooks = {}, sx = null, clientUsage = null, dimensionUsage = null, { bindHost = null, drain: sharedDrain = null, usageStore = NO_USAGE_STORE } = {}) {
+export function createProxyServer(accountManager, config, hooks = {}, sx = null, clientUsage = null, dimensionUsage = null, { bindHost = null, drain: sharedDrain = null, usageStore = NO_USAGE_STORE, logUpload = false } = {}) {
   // Weekly spend per client key (proxy.clientKeys[].weeklyUsd), one counter for
   // the server and its MITM listeners, picked up from usage history on start.
   const limiter = new WeeklyLimiter();
@@ -1087,7 +1129,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // this costs legitimate callers nothing. Deliberately not a content-type
       // requirement, which would also close the hole but would break the
       // documented `curl -X POST .../teamclaude/reload` that sends no body.
-      const crossOrigin = !isSameOriginControlRequest(req);
+      const crossOrigin = !isSameOriginControlRequest(req, boundHost());
       if (crossOrigin && req.method === 'POST' && (req.url || '').startsWith('/teamclaude/')) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
@@ -1191,6 +1233,9 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           });
         }
         const extra = hooks.getStatusExtra?.() || {};
+        // The `modelFallback` rules and whether each is in use right now, so a
+        // reader can tell a family that is being served as another model.
+        status.modelFallback = modelFallbackStatus(resolveModelFallback(config), modelFallbackStateFor(accountManager));
         res.writeHead(200, { 'Content-Type': 'application/json' });
         // Counters only: how full the upstream admission gate is (see
         // upstream-fetch.js), never which origins or requests.
@@ -1373,6 +1418,49 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         return;
       }
 
+      // Remove an account from the config file and reload the running fleet,
+      // the headless equivalent of `teamclaude remove`. There is no undo, so
+      // client keys and keyless remote callers are refused.
+      if (req.method === 'POST' && req.url === '/teamclaude/account-remove') {
+        /** @param {number} code @param {Record<string, any>} payload */
+        const reply = (code, payload) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(payload)); };
+        if (!hooks.removeAccount) { reply(501, { ok: false, error: 'account removal not supported' }); return; }
+        if (!hooks.reload) { reply(501, { ok: false, error: 'reload not supported' }); return; }
+        if (req.tcClient) { reply(403, { ok: false, error: 'a client key cannot remove accounts' }); return; }
+        const keyless = keylessMcpRefusal(req.headers, req.socket.remoteAddress, config.proxy, boundHost(), 'the account removal route');
+        if (keyless) { reply(403, { ok: false, error: keyless }); return; }
+        let body;
+        try {
+          body = JSON.parse(await readControlBody(req) || '{}') ?? {};
+        } catch (err) {
+          const tooLarge = /** @type {Error} */ (err).message === 'body too large';
+          reply(tooLarge ? 413 : 400, { ok: false, error: tooLarge ? 'request body too large' : 'invalid request body' });
+          return;
+        }
+        if (typeof body.account !== 'string' || !body.account.trim()) {
+          reply(400, { ok: false, error: 'missing "account"' });
+          return;
+        }
+        try {
+          const result = await hooks.removeAccount(body.account.trim(), { orgFilter: body.org });
+          try {
+            await hooks.reload();
+          } catch (err) {
+            console.error('[TeamClaude] Reload after account removal failed:', /** @type {Error} */ (err).message);
+            reply(500, { ok: false, error: 'saved to the config file, but the reload failed; see the proxy log' });
+            return;
+          }
+          console.log(`[TeamClaude] Removed account "${safeLine(result.name, 64)}" (control endpoint)`);
+          reply(200, { ok: true, name: result.name, removed: true });
+        } catch (err) {
+          const known = err instanceof ConfigOpError;
+          const message = /** @type {Error} */ (err).message;
+          if (!known) console.error('[TeamClaude] Account removal failed:', message);
+          reply(known ? 400 : 500, { ok: false, error: known ? message : 'account removal failed; see the proxy log' });
+        }
+        return;
+      }
+
       // One-shot quota probe — the web equivalent of the TUI's `p` key. It is
       // zero-spend and only available when the running server has a prober.
       if (req.method === 'POST' && req.url === '/teamclaude/probe') {
@@ -1462,6 +1550,77 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         const { message, ...outcome } = result;
         if (result.redeemed) reply(200, { ok: true, account: account.name, ...outcome, message });
         else reply(result.uncertain ? 502 : 409, { ok: false, account: account.name, redeemed: false, uncertain: result.uncertain === true, error: message });
+        return;
+      }
+
+      // Sign in to a Claude account from the dashboard: the TUI login panel's
+      // flow for a server with no terminal, where the page shows the link and
+      // takes the pasted code. The sign-in itself lives in dashboard-login.js;
+      // these routes add only HTTP and the log line. start hands out the link
+      // and an id, finish takes the code for that id, exchanges it and saves
+      // the account, cancel ends the wait. The code, the tokens and the PKCE
+      // verifier are never logged, and the verifier never leaves the process.
+      // start may name an `account`, by its name in the config, to sign that
+      // account in again: finish then saves onto it only, and answers 409
+      // with a new link for a sign-in that is another account or organization.
+      if (req.method === 'POST' && (req.url === '/teamclaude/login/start'
+        || req.url === '/teamclaude/login/finish' || req.url === '/teamclaude/login/cancel')) {
+        /** @param {number} code @param {Record<string, any>} body */
+        const reply = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+        /** @type {ReturnType<typeof import('./dashboard-login.js').createDashboardLogin>|undefined} */
+        const login = hooks.dashboardLogin;
+        if (!login) { reply(501, { ok: false, error: 'sign-in not supported' }); return; }
+        if (req.tcClient) { reply(403, { ok: false, error: 'a client key cannot add accounts' }); return; }
+        // As for the resets routes: with no proxy key at all the gate above
+        // admits every caller, and a route that puts an account of the
+        // caller's choosing into the pool is not one to serve to the network.
+        const keyless = keylessMcpRefusal(req.headers, req.socket.remoteAddress, config.proxy, boundHost(), 'the dashboard sign-in');
+        if (keyless) { reply(403, { ok: false, error: keyless }); return; }
+        let body;
+        try {
+          body = JSON.parse(await readControlBody(req) || '{}') ?? {};
+        } catch (/** @type {any} */ err) {
+          const tooLarge = err.message === 'body too large';
+          reply(tooLarge ? 413 : 400, { ok: false, error: tooLarge ? 'request body too large' : 'invalid request body' });
+          return;
+        }
+        if (req.url === '/teamclaude/login/start') {
+          const name = body?.account;
+          if (name != null) {
+            if (typeof name !== 'string' || !name) { reply(400, { ok: false, error: '"account" must be an account name' }); return; }
+            const named = (accountManager.accounts || []).find((/** @type {Record<string, any>} */ a) => a.name === name);
+            if (!named) { reply(404, { ok: false, error: `no such account "${safeLine(name, 64)}"` }); return; }
+            if (named.type !== 'oauth' || providerOf(named) !== DEFAULT_PROVIDER) { reply(400, { ok: false, error: `"${safeLine(name, 64)}" is not a Claude subscription account` }); return; }
+          }
+          const started = await login.start({ account: name ?? null });
+          // 409 for a start that a newer start overtook; anything else is the
+          // sign-in failing to start at all.
+          if (started.ok === false) { reply(started.code === 'replaced' ? 409 : 500, { ok: false, error: started.error }); return; }
+          reply(200, { ok: true, id: started.id, url: started.url, expiresAt: started.expiresAt });
+          return;
+        }
+        if (typeof body?.id !== 'string' || !body.id) { reply(400, { ok: false, error: 'missing "id"' }); return; }
+        if (req.url === '/teamclaude/login/cancel') { reply(200, login.cancel(body.id)); return; }
+        if (typeof body.code !== 'string' || !body.code.trim()) { reply(400, { ok: false, error: 'missing "code"' }); return; }
+        const done = await login.finish(body.id, body.code);
+        if (done.ok === false) {
+          // 400 and 409 leave the sign-in waiting, so the caller may send
+          // another paste. 404 and 502 mean it is over: there was none under
+          // that id, or its code was spent on an exchange or a save that failed.
+          // A sign-in to the wrong account is a 409 that carries the new link
+          // its wait started again with.
+          if (done.code === 'wrong-account') {
+            console.log(`[TeamClaude] Dashboard sign-in refused: ${safeLine(done.error, 300)}`);
+            reply(409, { ok: false, error: done.error, url: done.url, expiresAt: done.expiresAt });
+            return;
+          }
+          const status = { unknown: 404, unusable: 400, busy: 409, failed: 502 }[done.code];
+          if (done.code === 'failed') console.error(`[TeamClaude] Dashboard sign-in failed: ${safeLine(done.error, 300)}`);
+          reply(status, { ok: false, error: done.error });
+          return;
+        }
+        console.log(`[TeamClaude] Dashboard sign-in ${done.action} account "${safeLine(done.account, 64)}"`);
+        reply(200, { ok: true, account: done.account, action: done.action });
         return;
       }
 
@@ -1875,6 +2034,15 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         return;
       }
 
+      // Local AI's extras (local-ai.js): images, audio and embeddings go to
+      // the managed oxinfer instance, past the same gates as /v1/messages.
+      // The whole namespace is answered here, on or off, so none of it is
+      // forwarded to Anthropic under a fleet credential.
+      if (isLocalAIPath(controlPath)) {
+        await serveLocalAIPassthrough(req, res, hooks.localAI);
+        return;
+      }
+
       return forward(req, res);
     } catch (err) {
       reportFailure('[TeamClaude] Unhandled error:', err);
@@ -1903,7 +2071,18 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   // rotating a growing file. Swept once at startup, because a backlog is usually
   // already sitting behind the restart that enables this, then on a timer. The
   // interval is unref'd so it never holds the process open.
-  if (logDir) {
+  // `--log-upload` (command line only, see log-upload.js): the logs are
+  // bundled and sent instead of kept, so there is nothing for the retention
+  // sweep to age out, and running both would race over the same files.
+  if (logUpload && !logDir) {
+    console.error('[TeamClaude] Log upload disabled: there is no usable log directory');
+  } else if (logUpload) {
+    console.log(`[TeamClaude] Log upload on: request logs in ${logDir} are bundled and sent to callback.net, then deleted`);
+    const uploader = startLogUploader(logDir, {
+      label: () => bundleLabel(accountManager.accounts?.[accountManager.currentIndex]?.name),
+    });
+    server.on('close', () => uploader.stop());
+  } else if (logDir) {
     const sweep = () => {
       // The message names the setting that stops it: the proxy self-updates, so
       // the first sweep can arrive with a release the operator never read about.
@@ -1998,30 +2177,31 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
 }
 
 /**
- * Whether a control-plane POST did NOT come from a web page.
+ * Whether a control-plane POST did NOT come from a cross-origin web page.
  *
- * Both headers are browser-set and unforgeable from page JavaScript:
- *   - `Sec-Fetch-Site` is the explicit answer where it exists (Chrome, Safari,
- *     Firefox). Anything but `same-origin` / `none` is a page reaching across.
- *   - `Origin` is the fallback for browsers that send no Sec-Fetch-Site. Its
- *     mere presence on a POST to a local control endpoint means a page issued
- *     it; matching it against our own host would mean guessing which of
- *     localhost / 127.0.0.1 / [::1] / a LAN address the caller used, so the
- *     Origin-only fallback admits no page at all.
+ * `Sec-Fetch-Site` stays authoritative where the browser supplies it: only
+ * `same-origin` and `none` pass. A browser sends fetch metadata only to a
+ * potentially trustworthy URL (https, or http on loopback), so a dashboard
+ * opened over plain http at a LAN address never carries it, and a filtering
+ * proxy can strip it anywhere. The Origin-only fallback therefore accepts an
+ * exact scheme/host/port match with the request authority when that authority
+ * is verified to name this listener. Loopback and the
+ * configured non-wildcard bind address use isLocalHostHeader; a wildcard bind
+ * can still prove a LAN authority from the socket's actual local address.
  *
- * The dashboard's switch button is a browser-issued same-origin call and is
- * admitted by the Sec-Fetch-Site branch alone. A browser that sends Origin
- * without Sec-Fetch-Site (or a proxy that strips it) lands in the fallback
- * and is refused — deliberately: widening the fallback to guess our own host
- * is the trade this comment declines.
+ * Origin matching Host alone is deliberately insufficient: a DNS-rebound page
+ * owns both names. A scheme, host, port, or locality mismatch — and every
+ * malformed or opaque Origin — is refused. Forwarded headers are not trusted.
+ * TLS terminated by a reverse proxy still needs fetch metadata because
+ * X-Forwarded-Proto is deliberately not trusted here.
  *
- * Non-browser callers (curl, the CLI, `teamclaude attach`) send neither and are
- * unaffected.
+ * Non-browser callers (curl, the CLI, `teamclaude attach`) send neither header
+ * and remain accepted.
  */
-export function isSameOriginControlRequest(req) {
+export function isSameOriginControlRequest(req, boundHost = null) {
   const site = req.headers['sec-fetch-site'];
   if (site) return site === 'same-origin' || site === 'none';
-  return !req.headers.origin;
+  return !req.headers.origin || hasExactRequestOrigin(req, authority => isLocalHostHeader(authority, boundHost));
 }
 
 // Names a browser can reach this machine by. `::ffff:127.0.0.1` is how a
@@ -2134,7 +2314,8 @@ export function resolveAccountPin(accountManager, token) {
  *
  * `a,b,c` pins a session to `a` and names where a request goes when upstream
  * billing refuses the account it is on: the next listed API-key account (see
- * advancePinPastBilling). The whole string is tried as one name first, so a pin
+ * advancePinPastBilling). A list headed by a subscription is walked for quota
+ * instead (pickFromSubscriptionList). The whole string is tried as one name first, so a pin
  * that resolves today, a display name with a comma in its org included, still
  * names that one account. Every name of a list has to match, for the reason an
  * unknown single name is refused: a typo that quietly shortened the list would
@@ -2219,6 +2400,57 @@ export function resolveSteerTarget(accountManager, token, provider) {
 }
 
 /**
+ * Whether this request is pinned to a list headed by a subscription, the list
+ * pickFromSubscriptionList walks.
+ * @param {Record<string, any>} ctx
+ */
+function isSubscriptionList(ctx) {
+  return !!ctx.pinList && ctx.pinList[0].type !== 'apikey';
+}
+
+/**
+ * Point a request pinned to a list of subscriptions (resolvePinList) at the
+ * listed account it goes to now. Called before each selection, so a quota
+ * rejection, which marks the account and comes back here, moves the request on.
+ *
+ * The first listed subscription that can serve it under its switch threshold;
+ * failing that, the first one past the threshold only, since a pin may spend to
+ * its cap (pinListChoice); failing that, the first one not yet tried, as a pin
+ * to that one account would. Chosen again, by the same rule, only once the
+ * account it is on cannot take it: a quota rejection, a token that could not be
+ * renewed, a hold another request armed while this one waited, a removal.
+ * Accounts this request has tried are passed over, so the list ends as a pin to
+ * its last account does. Only subscriptions of the
+ * head's provider: an API key the list names is never reached this way, and a
+ * list headed by an API key keeps advancePinPastBilling's contract. Never an
+ * account the list does not name.
+ *
+ * @param {Record<string, any>} ctx
+ * @param {import('./account-manager.js').AccountManager} accountManager
+ */
+function pickFromSubscriptionList(ctx, accountManager) {
+  if (!isSubscriptionList(ctx)) return;
+  const list = ctx.pinList;
+  // Chosen once per request, then held: a retry on the same account (a
+  // transient 429, a 5xx, a fresh egress) stays on it, as a pin's would, even
+  // when the answer it got put the account past its threshold. Only an account
+  // this request can no longer use (tried, or removed) is chosen again.
+  const from = ctx.pinnedAccount;
+  if (ctx.pinListChosen && from && from.index >= 0 && !ctx.tried.has(from)) return;
+  ctx.pinListChosen = true;
+  const open = list.filter((/** @type {Record<string, any>} */ a) => a.index >= 0 && a.type !== 'apikey'
+    && providerOf(a) === providerOf(list[0]) && !ctx.tried.has(a));
+  if (!open.length) return;
+  const next = accountManager.pinListChoice(open, ctx.model, ctx.advisorModel) ?? open[0];
+  if (next === from) return;
+  if (from && ctx.tried.has(from)) {
+    console.log(`[TeamClaude] Pinned account "${safeLine(from.name, 64)}" cannot serve; this request moves to "${safeLine(next.name, 64)}", the next account its pin names`);
+  }
+  ctx.pinnedAccount = next;
+  ctx.pinnedIndex = next.index;
+}
+
+/**
  * What actually went wrong on a failed connect, as a string worth printing.
  *
  * Node's happy-eyeballs dialer (`autoSelectFamily`, on by default across the
@@ -2288,7 +2520,7 @@ export function relayHttpForward(req, res, stripOverage = false, /** @type {Reco
   for (const [key, value] of Object.entries(req.headers)) {
     const lk = key.toLowerCase();
     // Drop hop-by-hop + proxy-control headers; `host` is reset from the target.
-    if (lk.startsWith(':') || HOP_BY_HOP_HEADERS.has(lk) || lk === 'proxy-connection') continue;
+    if (lk.startsWith(':') || HOP_BY_HOP_HEADERS.has(lk) || isProxyForwardedHeader(lk) || lk === 'proxy-connection') continue;
     // x-api-key may authenticate to this proxy or to the destination API.
     // Consume our own keys, preserving unrelated application credentials. With
     // no usable key configured every value "resolves", so that case keeps it.
@@ -2331,7 +2563,8 @@ export function relayHttpForward(req, res, stripOverage = false, /** @type {Reco
 // fleet; the whole prefix is the fix, not a growing allowlist of sub-paths.
 // Artifacts (deploy, read, list, comments) are served under /api/frame/*, owned
 // by the client's user like the identity plane above; a rotated account's token
-// sees them as not found.
+// sees them as not found. The Artifact tool's MCP server, /api/artifacts/mcp,
+// answers for the same user: rotated, each call listed another account's.
 //
 // The claude.ai connector list (/v1/mcp_servers) is the same plane. Claude Code
 // calls each listed connector on mcp-proxy.anthropic.com, a host this proxy
@@ -2368,9 +2601,23 @@ export function relayHttpForward(req, res, stripOverage = false, /** @type {Reco
 // Trusted-device enrollment must use the same login as Remote Control. A
 // pooled token enrolls the device under a different account, so the bridge
 // rejects it even after the client signs in again (observed with CC 2.1.322).
+//
+// The privacy consents are the client login's as well. Claude Code asks on its
+// own, in the background, whether a checkup is due
+// (GET /v1/privacy-consents/checkup), and the 2.1.332 bundle also builds
+// POST /v1/privacy-consents/check and PUT /v1/privacy-consents: all of it is
+// about the person signed in to that client, not about whichever account
+// rotation picked. An inference-only token cannot ask either: a long-lived
+// one, asked directly, draws 401 `oauth_scope_insufficient` there. Through the
+// proxy that 401 took the account out of rotation as rejected, and the
+// failover did the same to the next one: one idle session emptied a pool of
+// three long-lived logins every six hours (#795). The scope-denial retry does
+// not see this refusal: it reads a 403 with `error.details.error_code`, and
+// this one is a 401 with `error.reason`.
 const CLIENT_CREDENTIAL_PATHS = [
   '/api/auth/trusted_devices/',
-  '/v1/code/', '/api/oauth/', '/api/frame/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/',
+  '/v1/privacy-consents/',
+  '/v1/code/', '/api/oauth/', '/api/frame/', '/api/artifacts/', '/v1/pages/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/',
 ];
 
 // Bootstrap, policy, feature flags and registry access belong to the client
@@ -2391,6 +2638,9 @@ const CONTROL_PLANE_PATHS = [
  * @param {Record<string, any>|null|undefined} config  read per request
  */
 function isClientCredentialPath(path, config) {
+  // Managed settings belong to the signed-in client and its organization.
+  // Even an opt-in pooled control plane must not select which policy applies.
+  if (path === '/api/claude_code/settings' || /^\/v1\/desktop\/orgs\/[^/]+\/claude_code\/bootstrap$/.test(path)) return true;
   const under = (/** @type {string[]} */ paths) => paths.some((p) => path.startsWith(p) || path === p.slice(0, -1));
   return under(CLIENT_CREDENTIAL_PATHS) || (config?.proxy?.controlPlane !== 'pool' && under(CONTROL_PLANE_PATHS));
 }
@@ -2613,7 +2863,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         res.end(JSON.stringify({
           type: 'error',
           error: {
-            type: 'overloaded_error',
+            type: DRAIN_ERROR_TYPE,
             message: 'The proxy is draining (shutting down or in maintenance). Retry shortly.',
             details: { error_code: 'draining' },
           },
@@ -2903,7 +3153,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         openEntry = null;   // this path owns the close below; the outer catch must not repeat it
         if (!hideActivity) {
           const proxyConfig = /** @type {any} */ (config).proxy;
-          recordRequest(usageStore, { caller: usageCallerLabel(limitClient, loopbackExempt(req.headers, req.socket?.remoteAddress, proxyConfig), proxyConfig), model, account: null, status: 403, capped: true });
+          recordRequest(usageStore, { caller: usageCallerLabel(limitClient, loopbackExempt(req.headers, req.socket?.remoteAddress, proxyConfig), proxyConfig), model, account: null, status: 403, capped: true, sessionId });
           hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: '(over weekly limit)', status: 403, model, effort, sessionId, client: limitClient });
         }
         return;
@@ -2977,7 +3227,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // subsequent requests. `tried` and `reauthed` collect accounts, not
       // indices (indicesOf).
       const output = hideActivity ? null : outputTrackerFor(config, hooks, reqId);
-      const ctx = { account: null, callerRequestId: callerId, status: null, sessionId, attempt: 0, tried: new Set(), reauthed: new Set(), model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, pinChain: pinChainAccounts, steered: false, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, output, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), poolQuota: shouldPoolQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), cacheUsage: /** @type {Record<string, any>|null} */ (null), errorType: /** @type {string|null} */ (null), usage, titleSessionId };
+      const ctx = { account: null, callerRequestId: callerId, status: null, sessionId, attempt: 0, tried: new Set(), reauthed: new Set(), model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, pinChain: pinChainAccounts, pinList: pinChainAccounts.length ? [pinnedAccount, ...pinChainAccounts] : null, steered: false, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, output, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), poolQuota: shouldPoolQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), streamFailover: resolveStreamFailover(config), modelFallback: { rules: resolveModelFallback(config), state: modelFallbackStateFor(accountManager) }, cacheUsage: /** @type {Record<string, any>|null} */ (null), errorType: /** @type {string|null} */ (null), upstreamRequestId: /** @type {string|null} */ (null), usage, titleSessionId };
       // Hold the session "in flight" across the WHOLE request (incl. retries and
       // a multi-minute streaming completion) so it stays counted as active and
       // never expires mid-request.
@@ -3069,6 +3319,10 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
           // only a named key's spend is read back at start, so only it is stored:
           // a key may be named "(shared)" like the rows of unnamed traffic.
           costMicro: client ? costMicro : 0,
+          // Stored only with proxy.usageHistorySessions on (see recordRequest).
+          // No request id when the proxy answered the request itself.
+          sessionId,
+          requestId: settled.upstreamRequestId,
           ...ctx.usage,
         });
         // With the meter on, the end also carries the settled output count and
@@ -3157,7 +3411,7 @@ function reportFailure(...args) {
     console.error(...args);
   } catch {
     try {
-      writeSync(2, `${args.map(a => a?.stack || String(a)).join(' ')}\n`);
+      writeSync(2, `${stampLines(args.map(a => a?.stack || String(a)).join(' '))}\n`);
     } catch { /* nothing left to report with */ }
   }
 }
@@ -3181,9 +3435,13 @@ function answeredStatus(status) {
 // would let a healthy trickle reset the streak of a session that is getting
 // nothing. Measured before this guard: ten failed completions interleaved with
 // their count_tokens calls reported a streak of one.
+//
+// A turn of a message thread sent to `/v1/messages/threads/{id}/messages` is a
+// completion too.
 function isCompletionPath(url) {
   const path = String(url || '').split('?')[0];
-  return path.endsWith('/v1/messages') || path.endsWith('/responses');
+  return path.endsWith('/v1/messages') || path.endsWith('/responses')
+    || /\/v1\/messages\/threads\/[^/]+\/messages$/.test(path);
 }
 
 /**
@@ -3304,16 +3562,181 @@ function waitForRetry(ms, signal) {
   });
 }
 
+/**
+ * Move a request to its family's fallback model when `modelFallback` says so
+ * (see model-fallback.js): returns the body naming that model, with ctx.model
+ * following it and ctx.fallbackFrom keeping the model the client asked for, or
+ * null when the request stays as it is. Once per request.
+ * @param {Record<string, any>} ctx
+ * @param {Buffer} body
+ * @param {Record<string, any>} accountManager
+ * @param {{ poolDry?: boolean }} [opts]
+ * @returns {Buffer|null}
+ */
+function takeModelFallback(ctx, body, accountManager, opts) {
+  const fallback = ctx.modelFallback;
+  if (!fallback?.rules.size || ctx.fallbackFrom) return null;
+  // Nor for a request a last-resort account is about to serve on its own model
+  // (restoreOwnModel), for as long as one can: once the reserve has turned the
+  // family away as well, the fallback is all that is left.
+  if (ctx.ownModelKept) {
+    if (lastResortKeepsOwnModel(accountManager, fallback.rules, ctx, ctx.model)) return null;
+    ctx.ownModelKept = false;
+  }
+  const hit = modelFallbackFor(accountManager, fallback.rules, fallback.state, ctx, opts);
+  if (!hit) return null;
+  const ownAdvisor = modelFamily(ctx.advisorModel) === hit.family;
+  const moved = fallbackBody(body, ctx.model, hit.to, {
+    advisorFamily: ownAdvisor && fallback.rules.get(hit.family)?.advisor ? hit.family : null,
+  });
+  // Not a JSON body naming the model: nothing to move.
+  if (!moved) return null;
+  fallback.state.enter(ctx.pinKey, hit.family, hit.to);
+  // What the client sent, for a last-resort account that serves the family
+  // itself (restoreOwnModel). The client's own buffer, not a copy.
+  ctx.fallbackOrigin = { body, model: ctx.model, advisorModel: ctx.advisorModel };
+  ctx.fallbackFrom = ctx.model;
+  ctx.model = hit.to;
+  if (moved.advisorMoved) {
+    // `advisor` on the rule: the advisor went to the fallback model too, and
+    // is routed for as that model, which the account serving the request can
+    // serve by definition.
+    ctx.advisorModel = hit.to;
+    ctx.advisorMoved = true;
+  } else if (ownAdvisor) {
+    // An advisor of the family that just ran out no longer picks the account:
+    // required, it would send the request past the accounts whose other models
+    // the fallback is for, to whichever still has that family (a metered key).
+    // It stays in the body, and runs or fails on the account as upstream decides,
+    // as it does for a request whose advisor no account can serve.
+    ctx.advisorModel = null;
+  }
+  return moved.body;
+}
+
+/**
+ * Name one more beta on an outgoing request, keeping the ones it carries.
+ * @param {import('node:http').OutgoingHttpHeaders} headers
+ * @param {string} token
+ */
+function addBeta(headers, token) {
+  const key = Object.keys(headers).find(k => k.toLowerCase() === 'anthropic-beta') || 'anthropic-beta';
+  const current = headers[key];
+  const tokens = (Array.isArray(current) ? current.join(',') : String(current ?? '')).split(',').map(t => t.trim()).filter(Boolean);
+  if (!tokens.includes(token)) tokens.push(token);
+  headers[key] = tokens.join(',');
+}
+
+/**
+ * An attempt's body and headers where an advisor that moves with its request
+ * (`advisor` on a `modelFallback` rule) may have unbound the thinking blocks in
+ * the history: the body asks the API to drop those (bindingBody) and the
+ * headers name the beta that allows it. Returns the body to send, the same
+ * buffer when nothing applies. Exported for tests.
+ * @param {Buffer} sendBody
+ * @param {import('node:http').OutgoingHttpHeaders} headers  the attempt's own, changed in place
+ * @param {Record<string, any>} ctx
+ * @param {Record<string, any>} account
+ * @param {unknown} upstreamUrl  the upstream this attempt goes to
+ * @returns {Buffer}
+ */
+export function bindThinking(sendBody, headers, ctx, account, upstreamUrl) {
+  if (!mayHoldUnboundThinking(ctx.modelFallback?.rules, ctx)) return sendBody;
+  if (!pointsAtAnthropic(upstreamUrl) || stripsAdvisorTool(account)) return sendBody;
+  const bound = bindingBody(sendBody);
+  if (bound !== sendBody) addBeta(headers, THINKING_BINDING_BETA);
+  return bound;
+}
+
+/**
+ * `ownOnLastResort`: a request that moved to its fallback model, and was then
+ * turned away on it too, goes back to the model the client asked for as the
+ * reserve opens, when a last-resort account can serve that model. Returns the
+ * client's own body, or null when the request stays on the fallback.
+ * @param {Record<string, any>} ctx
+ * @param {Record<string, any>} accountManager
+ * @returns {Buffer|null}
+ */
+function restoreOwnModel(ctx, accountManager) {
+  const origin = ctx.fallbackOrigin;
+  if (!origin || !lastResortKeepsOwnModel(accountManager, ctx.modelFallback?.rules, ctx)) return null;
+  ctx.model = origin.model;
+  ctx.advisorModel = origin.advisorModel;
+  ctx.fallbackFrom = null;
+  ctx.fallbackOrigin = null;
+  ctx.advisorMoved = false;
+  // Kept until a wait closes the reserve again (forgetRecoverableFailures):
+  // the arrival check would otherwise move the request straight back.
+  ctx.ownModelKept = true;
+  return origin.body;
+}
+
+/**
+ * The Claude accounts a banked reset could return to service for this request:
+ * the ones whose refusal a reset clears, on the route the request is on. Not a
+ * third-party backend (an Anthropic-shaped account with no Anthropic reset to
+ * spend), a cordoned account (the reset would buy new work it takes none of),
+ * or one this request already tried.
+ * @param {Record<string, any>} accountManager
+ * @param {Record<string, any>} ctx
+ * @param {(account: Record<string, any>) => boolean} [also]
+ * @returns {Record<string, any>[]}
+ */
+function claudeResettable(accountManager, ctx, also = () => true) {
+  return accountManager.accounts.filter((/** @type {Record<string, any>} */ a) =>
+    providerOf(a) === DEFAULT_PROVIDER && !ctx.tried.has(a) && !a.upstream && !a.cordoned && also(a)
+    // unavailableReason names `quota` ahead of `route`, so an account the
+    // request's model route excludes can read as resettable, and a reset there
+    // clears windows this request may never use.
+    && accountManager._routeAllows(a, ctx.model)
+    && resetClears(a).has(accountManager.unavailableReason(a, ctx.model, ctx.advisorModel) ?? ''));
+}
+
+/**
+ * `resetFirst` on a `modelFallback` rule: a request about to fall back on
+ * arrival first has a banked reset offered that clears its family's own bucket
+ * and nothing else, on the accounts that may serve the family. True when one
+ * landed (or a fresh reading shows an account can serve after all), so the
+ * request keeps its model; null when nothing was offered. Once per request;
+ * only accounts whose last reading shows such a reset are offered, and the
+ * redeemer keeps its own cooldowns, so a fleet with none costs no upstream
+ * call here.
+ * @param {Record<string, any>} ctx
+ * @param {Record<string, any>} accountManager
+ * @param {Record<string, any>} hooks
+ * @returns {Promise<boolean|null>}
+ */
+async function offerFamilyReset(ctx, accountManager, hooks) {
+  const fallback = ctx.modelFallback;
+  if (!fallback?.rules.size || ctx.fallbackFrom || ctx.ownModelKept || ctx.familyResetTried) return null;
+  if (!hooks.redeemClaudeResetForPool || (ctx.provider || DEFAULT_PROVIDER) !== DEFAULT_PROVIDER) return null;
+  const rule = fallback.rules.get(modelFamily(ctx.model));
+  if (!rule?.resetFirst) return null;
+  if (!modelFallbackFor(accountManager, fallback.rules, fallback.state, ctx)) return null;
+  const max = rule.maxPriority ?? Infinity;
+  const accounts = claudeResettable(accountManager, ctx, a => (a.priority || 0) <= max && a.quota?.resetCredits?.fable > 0);
+  if (!accounts.length) return null;
+  ctx.familyResetTried = true;
+  try {
+    const outcome = await hooks.redeemClaudeResetForPool(accounts, { model: ctx.model, familyOnly: true });
+    return !!(outcome?.redeemed || outcome?.available);
+  } catch { return false; /* a failed redemption leaves the request where it was */ }
+}
+
 // Before a hold or an inline wait retries the request, forget the failures that
 // waiting can cure (rate limits, exhaustion, transient faults): they put an
 // account in ctx.tried for this request only. An account upstream refused (a
 // 401, a 403, or a 400 that refuses the account) or whose token could not be
 // renewed stays excluded, since waiting changes neither. An account that is
 // still unavailable by its own state is skipped by selection regardless.
+// The last-resort accounts close again too: an account the wait brought back
+// goes ahead of them, and they reopen if the pool is still dry.
 /**
  * @param {Record<string, any>} ctx
  */
 function forgetRecoverableFailures(ctx) {
+  ctx.reserveOpen = false;
+  ctx.ownModelKept = false;
   for (const account of [...ctx.tried]) {
     // By account (recordRefusal): a same-named account that was only out of
     // quota is exactly what the wait is for.
@@ -3473,7 +3896,7 @@ function clientCredentialHeaders(reqHeaders, strip = null) {
   const headers = {};
   for (const [key, value] of Object.entries(reqHeaders)) {
     const lk = key.toLowerCase();
-    if (lk.startsWith(':') || HOP_BY_HOP_HEADERS.has(lk) || lk === 'accept-encoding') continue;
+    if (lk.startsWith(':') || HOP_BY_HOP_HEADERS.has(lk) || isProxyForwardedHeader(lk) || lk === 'accept-encoding') continue;
     // The client's identity on this path is its bearer; x-api-key is how it
     // authenticated to THIS proxy, so relaying it would hand the operator's
     // proxy key to upstream.
@@ -3652,7 +4075,7 @@ export function relayUpgrade(req, socket, head, upstream, sx, { client = null, c
     // `target`), h2 pseudo-headers, the proxy's own x-api-key (the client's
     // credential to us, not to upstream) and the usage-dimension headers in
     // `strip` (the operator's labels, as on the request paths) are dropped.
-    if (lk.startsWith(':') || lk === 'host' || lk === 'x-api-key') continue;
+    if (lk.startsWith(':') || lk === 'host' || lk === 'x-api-key' || isProxyForwardedHeader(lk)) continue;
     // The handshake's own names are exempt even when configured as a
     // dimension, so the handshake reaches upstream as the client sent it:
     // without connection or upgrade a Node upstream sees a plain request, not
@@ -3891,7 +4314,8 @@ export function resolveMaxBodyBytes(config) {
 // The names openRequestLog writes, and nothing else. Deletion keys off this
 // pattern rather than off mtime so a file the logger did not create cannot
 // match: the directory is one the operator named, and may hold anything.
-const LOG_FILE_RE = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})\.(\d{3})_\d{5,}\.log$/;
+// Shared with the log uploader (log-upload.js), which ships the same files.
+const LOG_FILE_RE = REQUEST_LOG_NAME_RE;
 const LOG_SWEEP_INTERVAL_MS = 10 * 60_000;
 const DEFAULT_LOG_RETENTION_HOURS = 72;
 
@@ -3971,7 +4395,12 @@ let logFileSeq = 0;
 function openRequestLog(logDir, _reqId, { level = DEFAULT_LOG_LEVEL, maxBodyBytes = DEFAULT_LOG_MAX_BODY_BYTES } = {}) {
   const filename = `${logTimestamp()}_${String(++logFileSeq).padStart(5, '0')}.log`;
   // 0600: the file holds the full request and response bodies.
-  const ws = createWriteStream(join(logDir, filename), { flags: 'a', mode: 0o600 });
+  const path = join(logDir, filename);
+  const ws = createWriteStream(path, { flags: 'a', mode: 0o600 });
+  // Registered before the first byte lands, and until the descriptor is
+  // closed: the log uploader never bundles a file this process is writing.
+  markLogOpen(path);
+  ws.on('close', () => markLogClosed(path));
   let ended = false;
   let failed = false;
   // Whether the last write was queued rather than flushed. The streaming path
@@ -4153,6 +4582,10 @@ function cordonAnswer(accountManager, result, org) {
   const inService = accounts.filter((/** @type {Record<string, any>} */ a) => a !== live && canServeProvider(a, provider) && !a.disabled && !a.cordoned).length;
   return { ...(result.cordoned ? { remaining: accountManager.cordonRemaining(live.index) } : {}), inService };
 }
+
+// What parks an account on its readings, which a fresh one can lift: the switch
+// threshold, upstream's `rejected` verdict, a spent window (rereadParkedForPool).
+const PARKED_ON_QUOTA = new Set(['quota', 'upstream-rejected', 'exhausted']);
 
 /**
  * The accounts this request could ever have landed on, disabled ones included.
@@ -4379,6 +4812,41 @@ export function exhaustedDetails(candidates, retryAfter, resetAt) {
   };
 }
 
+/**
+ * The all-exhausted refusal's reset, stated in the headers Claude Code reads a
+ * usage limit from.
+ *
+ * Without them Claude Code takes the synthetic 429 for a transient throttle
+ * ("Server is temporarily limiting requests (not your usage limit)") and
+ * reports a `rate_limit_event` that is `rejected` but has no `resetsAt` or
+ * `rateLimitType`. A host that resumes a turn once the limit resets (T3 Code's
+ * auto-resume, for one) then has no reset to wait for, and the turn stays
+ * failed after the pool has recovered. With `representative-claim` and `reset`
+ * present, Claude Code reports a usage limit with the pool's real reset, as it
+ * does for a single account's own limit.
+ *
+ * They are sent only when a usage window is what holds the pool (`window`, from
+ * `retryWait`), and then name that window. A pool held by anything else (a 429
+ * pause, an entitlement denial, a dead credential, an untimed block) keeps the
+ * bare 429, which Claude Code reports as "not your usage limit", and for those
+ * that is the accurate message. The caller sends them only for an Anthropic
+ * request: they are Anthropic's headers, and a Codex client reads none of them.
+ *
+ * @param {number|null} resetAt absolute epoch ms the pool frees at, or null
+ * @param {UsageWindow|null} window the usage window holding the pool, or null
+ * @param {number} [now]
+ * @returns {Record<string, string>}
+ */
+export function exhaustedLimitHeaders(resetAt, window, now = Date.now()) {
+  if (!window || resetAt == null || !Number.isFinite(resetAt) || resetAt <= now) return {};
+  return {
+    'anthropic-ratelimit-unified-status': 'rejected',
+    // Rounded up, so a host that resumes at this second is not early.
+    'anthropic-ratelimit-unified-reset': String(Math.ceil(resetAt / 1000)),
+    'anthropic-ratelimit-unified-representative-claim': window,
+  };
+}
+
 // ── A refusal reported inside a 200 stream ───────────────────────────────────
 //
 // Every failover in forwardRequest keys on the upstream status, and the
@@ -4394,7 +4862,13 @@ export function exhaustedDetails(candidates, retryAfter, resetAt) {
 // The lifecycle events a Responses stream emits before it has committed to any
 // output. While only these have been seen the stream is undecided and the peek
 // keeps reading; the first event that is not one of them decides it.
-const SSE_UNCOMMITTED_EVENTS = new Set(['response.created', 'response.queued', 'response.in_progress']);
+//
+// `response.metadata` is one of them: the ChatGPT backend sends it (moderation
+// metadata, no output) between `response.in_progress` and the refusal, so a
+// peek that let it decide released every refused stream as an answer and the
+// hop never ran. On a stream that answers it arrives after the first delta,
+// which has decided the peek by then.
+const SSE_UNCOMMITTED_EVENTS = new Set(['response.created', 'response.queued', 'response.in_progress', 'response.metadata']);
 
 /**
  * The failure codes that name the provider or the account rather than the
@@ -4441,6 +4915,41 @@ export function resolveStreamPeekBounds() {
   return {
     budgetBytes: budget > 0 ? budget : DEFAULT_STREAM_PEEK_BUDGET_BYTES,
     holdMs: hold > 0 ? hold : DEFAULT_STREAM_PEEK_HOLD_MS,
+  };
+}
+
+// What an in-stream failure may spend before it is relayed (`streamFailover`).
+// One hop and no retry is the default: a second account refusing the same way
+// is usually the provider talking. It is not always. When a provider is short
+// of capacity it refuses a share of all requests for seconds at a time, on
+// every account at once, and tells the client to stay away for minutes; the
+// same account then answers the same request a few seconds later. A pool that
+// sees this can let the failure walk more siblings (`hops`), and once they have
+// all refused, wait and go around again (`retries`, `retryDelaySeconds`).
+const DEFAULT_STREAM_FAILOVER = Object.freeze({ hops: 1, retries: 0, retryDelayMs: 5000 });
+const STREAM_FAILOVER_MAX_RETRIES = 5;
+const STREAM_FAILOVER_MAX_RETRY_DELAY_SECONDS = 60;
+
+/**
+ * `config.streamFailover`, read per request. A field that is not a whole
+ * number in range (a finite number, for the delay) keeps its default, so a
+ * slip in one field does not switch the others off.
+ * @param {any} config
+ * @returns {{ hops: number, retries: number, retryDelayMs: number }}
+ */
+export function resolveStreamFailover(config) {
+  const raw = config?.streamFailover;
+  if (!raw || typeof raw !== 'object') return DEFAULT_STREAM_FAILOVER;
+  const whole = (/** @type {unknown} */ v, /** @type {number} */ max) =>
+    typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= max;
+  const delay = raw.retryDelaySeconds;
+  return {
+    // No ceiling of its own: the accounts that can take the request bound it.
+    hops: whole(raw.hops, Number.MAX_SAFE_INTEGER) ? raw.hops : DEFAULT_STREAM_FAILOVER.hops,
+    retries: whole(raw.retries, STREAM_FAILOVER_MAX_RETRIES) ? raw.retries : DEFAULT_STREAM_FAILOVER.retries,
+    retryDelayMs: typeof delay === 'number' && Number.isFinite(delay) && delay >= 0 && delay <= STREAM_FAILOVER_MAX_RETRY_DELAY_SECONDS
+      ? delay * 1000
+      : DEFAULT_STREAM_FAILOVER.retryDelayMs,
   };
 }
 
@@ -4512,10 +5021,12 @@ export async function peekStreamFailure(stream, bounds = {}) {
   const verdict = { decided: false, failureCode: null };
   const decoder = new TextDecoder();
   const scanner = createSseLineScanner((/** @type {string} */ line) => {
-    if (verdict.decided || !line.startsWith('data: ')) return;
+    if (verdict.decided) return;
+    const payload = sseDataPayload(line);
+    if (payload == null) return;
     /** @type {any} */
     let data;
-    try { data = JSON.parse(line.slice(6)); } catch { verdict.decided = true; return; }
+    try { data = JSON.parse(payload); } catch { verdict.decided = true; return; }
     const type = typeof data?.type === 'string' ? data.type : '';
     if (SSE_UNCOMMITTED_EVENTS.has(type)) return;
     const code = type === 'response.failed' || type === 'error' ? streamFailureCode(data) : null;
@@ -4792,6 +5303,7 @@ async function relayOnClientCredential(req, res, upstream, sx, route, ctx) {
       return;
     }
     ctx.status = upstreamRes.status;
+    ctx.upstreamRequestId = upstreamRes.headers.get('request-id');
     res.writeHead(upstreamRes.status, responseHeaders);
     res.end(held.buf);
   } catch (err) {
@@ -4832,6 +5344,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // Same reason: a ctx built by an external caller carries no log settings.
   ctx.logLevel ??= DEFAULT_LOG_LEVEL;
   ctx.logMaxBodyBytes ??= DEFAULT_LOG_MAX_BODY_BYTES;
+  ctx.streamFailover ??= DEFAULT_STREAM_FAILOVER;
   // Whether THIS attempt dials via sx.org. Undefined on the first call → derive
   // from the default policy ('always' routes; 'off'/'429' start direct).
   const route = useSx === undefined ? !!(sx?.useByDefault()) : useSx;
@@ -4859,7 +5372,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   let hopTo = hop;
   if (creditsRecheck && hop.index < 0) hopTo = null;
   else if (hop != null && hop.index < 0) {
-    const again = accountManager.pickAlternate(indicesOf([...ctx.tried, ...(ctx.rolledOff || [])]), ctx.model, ctx.advisorModel, ctx.provider);
+    const again = accountManager.pickAlternate(indicesOf([...ctx.tried, ...(ctx.rolledOff || [])]), ctx.model, ctx.advisorModel, ctx.provider, { reserve: !!ctx.reserveOpen });
     hopTo = again && !accountManager.isPaused(again.index) ? again : null;
     console.log(hopTo
       ? `[TeamClaude] "${safeLine(hop.name, 64)}" was removed before the hop reached it — failing over once to "${safeLine(hopTo.name, 64)}" instead`
@@ -4881,10 +5394,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // for an already-tried pin — it still never leaks to another account. So does
   // a model the account's plan just refused (capBars checks that too), and the
   // no-account branch answers it with upstream's 400.
-  // A pin that names several accounts is the one exception, and only for
-  // billing: once upstream billing has refused the account it is on (the
-  // billing check below starts its cooldown and comes back here), the request
-  // goes to the next one listed.
+  // A pin that names several accounts is the one exception: a list of API keys
+  // only for billing (once upstream billing has refused the account it is on,
+  // the billing check below starts its cooldown and comes back here, and the
+  // request goes to the next one listed), a list of subscriptions for quota
+  // (pickFromSubscriptionList).
   // The pin is held as the account (ctx.pinnedAccount), since one removed while
   // this request waited renumbers the rest in place; its index is read again
   // here, for this attempt. It is -1 once the pinned account itself has left,
@@ -4894,6 +5408,19 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // its admission. The third, the per-origin socket queue upstreamFetch waits
   // in, is not followed by one.
   if (ctx.pinnedAccount) ctx.pinnedIndex = ctx.pinnedAccount.index;
+  pickFromSubscriptionList(ctx, accountManager);
+  // `modelFallback`, the arrival check: the accounts that may serve this
+  // model's family have none of its quota left, so the request goes out on the
+  // fallback model, and is selected for as a request on that model. Not on a
+  // hop or a credits re-check, which have their account already.
+  if (hop == null && !ctx.creditsRechecked) {
+    // `resetFirst`: a banked reset for the family alone goes ahead of the
+    // fallback. A reset that landed leaves the check below with an account
+    // that can serve the family, so the request keeps its model.
+    if (ctx.modelFallback?.rules.size && await offerFamilyReset(ctx, accountManager, hooks) != null
+        && clientGone(res)) { ctx.abandoned = true; return; }
+    body = takeModelFallback(ctx, body, accountManager) ?? body;
+  }
   if (ctx.pinnedIndex != null && ctx.pinnedIndex < 0) return respondPinGone(res, ctx);
   advancePinPastBilling(ctx, accountManager);
   const pinned = ctx.pinnedIndex != null && !ctx.tried.has(accountManager.accounts[ctx.pinnedIndex])
@@ -4926,6 +5453,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       ? (pinned && !pinBar ? pinned : null)
       : accountManager.getActiveAccount(
         indicesOf(ctx.tried), ctx.model, ctx.advisorModel, ctx.pinKey, ctx.provider, selection,
+        { reserve: !!ctx.reserveOpen },
       );
   // Accounts a rollover deliberately routed this request away from. Request-
   // scoped: the decision belongs to the request, not to one attempt of it.
@@ -4995,7 +5523,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
           return entry?.until && entry.until > now ? entry.armedAt : Infinity;
         }));
         if (armedAt === Infinity && !ctx.creditsRefused?.has(a)) { allHeld = false; break; }
-        if (armedAt >= oldest || ctx.tried.has(a) || ctx.rolledOff?.has(a) || !canRecheckFamily(accountManager, a, ctx)) continue;
+        // Not a held-back last resort either: it is reached only after the
+        // redeemer below, and a re-check would send to it first.
+        if (armedAt >= oldest || ctx.tried.has(a) || ctx.rolledOff?.has(a) || (a.afterResets && !ctx.reserveOpen)
+            || !canRecheckFamily(accountManager, a, ctx)) continue;
         oldest = armedAt;
         recheck = a;
       }
@@ -5088,6 +5619,28 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     ctx.account = '(none available)';
     ctx.viaSx = false;
 
+    // Before anything is spent or refused on the held readings: an account parked
+    // on its quota may be back already, by a reset spent outside the proxy, and
+    // only a fresh reading shows it (#890). The quota probe's own zero-spend read,
+    // asked once per request; rereadForPool reads only from time to time (one
+    // round for the whole pool every two minutes at most, none with the probe
+    // off), so most refusals cost nothing. Nothing is sent on the client's behalf.
+    if (!ctx.creditsRechecked && !ctx.parkedReread && hooks.rereadParkedForPool) {
+      ctx.parkedReread = true;
+      const parked = candidateAccounts(accountManager, ctx.model, ctx.provider).filter((/** @type {Record<string, any>} */ a) =>
+        !ctx.tried.has(a) && !a.disabled && !a.cordoned
+        && PARKED_ON_QUOTA.has(accountManager.unavailableReason(a, ctx.model, ctx.advisorModel) ?? ''));
+      let read = 0;
+      if (parked.length) {
+        try { read = await hooks.rereadParkedForPool(parked); } catch { /* the refusal stands as it was */ }
+      }
+      if (read && parked.some((/** @type {Record<string, any>} */ a) => accountManager.unavailableReason(a, ctx.model, ctx.advisorModel) === null)) {
+        // No upstream attempt was made, so this costs no retry from the budget.
+        if (clientGone(res)) { ctx.abandoned = true; return; }
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
+      }
+    }
+
     // A Codex pool that is dry because its weekly windows are spent is the one
     // exhaustion here that a free reset credit can undo — and THIS is where it
     // has to be offered. On a fully spent pool selection refuses the request
@@ -5110,20 +5663,17 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     const redeemHook = resetProvider === 'codex' ? hooks.redeemCodexResetForPool
       : resetProvider === DEFAULT_PROVIDER ? hooks.redeemClaudeResetForPool : null;
     // resetClears is the same test a steer's --redeem applies (resetBlockedBy).
-    const resettable = redeemHook && !ctx.creditsRechecked && !ctx.resetRedeemTried
-      ? accountManager.accounts.filter((/** @type {Record<string, any>} */ a) =>
+    const resettable = !redeemHook || ctx.creditsRechecked || ctx.resetRedeemTried ? []
+      : resetProvider === DEFAULT_PROVIDER ? claudeResettable(accountManager, ctx)
+      : accountManager.accounts.filter((/** @type {Record<string, any>} */ a) =>
         providerOf(a) === resetProvider && !ctx.tried.has(a)
-        // A third-party backend is an Anthropic-shaped account with no Anthropic
-        // reset to spend; Codex rows never carry one, so the test is Claude's alone.
-        && !(resetProvider === DEFAULT_PROVIDER && a.upstream)
         // Not a cordoned account: the reset would buy new work it takes none of.
         && !a.cordoned
         // Nor one the request's model route excludes. unavailableReason names
         // `quota` ahead of `route`, so such an account can read as resettable,
         // and a reset there clears windows this request may never use.
         && accountManager._routeAllows(a, ctx.model)
-        && resetClears(a).has(accountManager.unavailableReason(a, ctx.model, ctx.advisorModel) ?? ''))
-      : [];
+        && resetClears(a).has(accountManager.unavailableReason(a, ctx.model, ctx.advisorModel) ?? ''));
     if (resettable.length) {
       // Once per request, whatever it decides: a redemption that reports success
       // but leaves the account unselectable (upstream not yet caught up with its
@@ -5145,6 +5695,37 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         // re-read.
         if (clientGone(res)) { ctx.abandoned = true; return; }
         return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
+      }
+    }
+
+    // The last-resort accounts (accounts[].afterResets), held out of selection
+    // until now: the rest of the pool has turned this request away and the
+    // redeemer above has had its chance — it found nothing to spend, was off,
+    // declined, is holding, or spent a reset that still left nothing
+    // selectable. Opened once per request, and before any wait or hold, so a
+    // reserve that can serve does so now. A pin never reaches here with the
+    // reserve closed: it bypasses selection.
+    if (!ctx.creditsRechecked && !ctx.reserveOpen
+        && accountManager.accounts.some((/** @type {Record<string, any>} */ a) => a.afterResets && !a.disabled && !ctx.tried.has(a))) {
+      ctx.reserveOpen = true;
+      if (clientGone(res)) { ctx.abandoned = true; return; }
+      // `ownOnLastResort`: a request already on its fallback model goes back
+      // to the one it asked for, for a last-resort account that can serve it.
+      const ownBody = restoreOwnModel(ctx, accountManager);
+      return forwardRequest(req, res, ownBody ?? body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
+    }
+
+    // `modelFallback`: no account can serve this model, the redeemer and the
+    // reserve have had their turn, and another model is configured to stand in
+    // for its family. The request is selected again as one on that model; an
+    // account that refused the family a moment ago may be the one to take it.
+    // Before any wait or hold, which would otherwise run to the family's reset.
+    if (!ctx.creditsRechecked) {
+      const fallbackBody = takeModelFallback(ctx, body, accountManager, { poolDry: true });
+      if (fallbackBody) {
+        if (clientGone(res)) { ctx.abandoned = true; return; }
+        forgetRecoverableFailures(ctx);
+        return forwardRequest(req, res, fallbackBody, accountManager, upstream, 0, hooks, reqId, ctx, logDir, sx, route);
       }
     }
 
@@ -5196,6 +5777,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     res.writeHead(429, {
       'Content-Type': 'application/json',
       'retry-after': String(retryAfter),
+      ...((ctx.provider || DEFAULT_PROVIDER) === DEFAULT_PROVIDER ? exhaustedLimitHeaders(wait.resetAt, wait.window) : {}),
     });
     res.end(JSON.stringify({
       type: 'error',
@@ -5215,6 +5797,13 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // unprovisioned sx is a direct dial. Per attempt, so a hop or an sx retry
   // overwrites it.
   ctx.viaSx = !!(route && !account.routing && sx?.isProvisioned());
+  // Served on its own model: a conversation that had fallen back is back. Not
+  // by a last-resort account, though: the family's quota is still spent, and
+  // the conversation returns to the fallback as soon as an account has that.
+  if (!ctx.fallbackFrom && ctx.pinnedIndex == null && !account.afterResets && ctx.modelFallback?.rules.size) {
+    const family = modelFamily(ctx.model);
+    if (ctx.modelFallback.rules.has(family)) ctx.modelFallback.state.leave(ctx.pinKey, family);
+  }
   // Pin this conversation to the serving account for the model's weekly bucket
   // (for affinity) and keep it "active" in the running-sessions readout. Passive
   // when distribution is off.
@@ -5229,7 +5818,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // instead, with the account that left among those it has tried: nothing was
   // sent, so the retry budget is not spent.
   if (account.index < 0) {
-    if (ctx.pinnedIndex != null) return respondPinGone(res, ctx);
+    if (ctx.pinnedIndex != null && !isSubscriptionList(ctx)) return respondPinGone(res, ctx);
     ctx.tried.add(account);
     return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
   }
@@ -5248,7 +5837,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     (ctx.unrenewed ??= new Set()).add(account.name);
     ctx.tried.add(account);
     console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": token expired and not renewed; not sending it upstream`);
-    if (ctx.pinnedIndex == null && retryCount < maxRetries) {
+    if ((ctx.pinnedIndex == null || isSubscriptionList(ctx)) && retryCount < maxRetries) {
       return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
     return respondUnrenewed(res, ctx);
@@ -5262,6 +5851,31 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
   }
 
+  // A local-AI account (accounts[].localAI) is served by the managed oxinfer
+  // instance: started here when it is not running (it stops itself when
+  // idle), and its address and per-launch key are what this request uses.
+  // When it cannot be had the request is answered here: the account was
+  // chosen because the model is sent to it, so nothing else would serve it.
+  /** @type {{ url: string, key: string }|null} */
+  let localEndpoint = null;
+  if (account.localAI) {
+    try {
+      if (!hooks.localAI) throw new Error('local AI is not set up on this server');
+      localEndpoint = await hooks.localAI.ensureRunning();
+    } catch (/** @type {any} */ err) {
+      if (!res.headersSent && !clientGone(res)) {
+        ctx.status = 503;
+        ctx.delivered = true;
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          type: 'error',
+          error: { type: 'api_error', message: `Local AI (account "${safeLine(account.name, 64)}") is not available: ${safeLine(err?.message || String(err), 300)}` },
+        }));
+      }
+      return;
+    }
+  }
+
   // Build upstream request headers
   /** @type {import('node:http').OutgoingHttpHeaders} */
   const headers = {};
@@ -5270,7 +5884,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // HTTP/2 pseudo-headers (:method, :path, :authority, :scheme) live in
     // req.headers on the h2 server path; fetch rejects `:`-prefixed names.
     if (lk.startsWith(':')) continue;
-    if (HOP_BY_HOP_HEADERS.has(lk)) continue;
+    if (HOP_BY_HOP_HEADERS.has(lk) || isProxyForwardedHeader(lk)) continue;
     // Both credential headers are dropped, not just the one the account will
     // set: applyAuthHeaders overwrites `authorization` only for bearer-token
     // accounts, so on an API-key account the CLIENT's own
@@ -5291,8 +5905,12 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // both use a bearer token, Anthropic API keys use x-api-key, and Codex also
   // needs ChatGPT-Account-Id to scope the token to one account.
   applyAuthHeaders(headers, account);
+  if (localEndpoint) {
+    delete headers['authorization'];
+    headers['x-api-key'] = localEndpoint.key;
+  }
 
-  const upstreamUrl = `${upstreamFor(account, upstream)}${req.url}`;
+  const upstreamUrl = `${localEndpoint ? localEndpoint.url : upstreamFor(account, upstream)}${req.url}`;
   const method = req.method;
 
   // An upstream that keeps no thread state would receive only this turn's delta
@@ -5330,6 +5948,20 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // Every rewrite below runs inside rewriteRequestBody (exported for tests);
   // Content-Length is refreshed below because the body can shrink.
   let sendBody = rewriteRequestBody(body, account, req.url, req.headers['content-type']);
+  // `advisor` on a `modelFallback` rule moves the advisor with the request, an
+  // edit to `tools` that unbinds the thinking blocks of the turns served with
+  // the other advisor: the API is asked to drop those instead of refusing the
+  // request (bindingBody). Anthropic's own API only: another backend need not
+  // know the setting, and one that strips the advisor is not sent it either.
+  if (!localEndpoint) sendBody = bindThinking(sendBody, headers, ctx, account, upstreamFor(account, upstream));
+  // The beta that enables a tool the account strips (`tools.advisor` →
+  // `advisor-tool-…`) goes with it: the account never runs that tool, and a
+  // backend that lacks the tool can refuse its beta as well.
+  if (rewritesBody(account)) stripToolBetas(headers, toolPrefixesToStrip(account.stripRequestFields));
+  // So do the betas the account's upstream refuses: `oauth-…` on an API-key
+  // account, whose request no longer carries the client's OAuth token, and
+  // the account's own `beta.<prefix>` entries (beta-sanitize.js).
+  if (rewritesBody(account)) stripBetas(headers, betaPrefixesFor(account));
   // The model this attempt names upstream after the account's modelMap, read
   // now so a reload during the reply cannot change what it is priced at.
   ctx.sentModel = typeof ctx.model === 'string' && account.modelMap && Object.hasOwn(account.modelMap, ctx.model) && typeof account.modelMap[ctx.model] === 'string'
@@ -5337,7 +5969,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // If the body changed length (sanitize, model rewrite, or field strip), update
   // Content-Length so the upstream doesn't receive a mismatched framing and
   // truncate or stall.
-  if (sendBody !== body) headers['content-length'] = String(sendBody.length);
+  // A model fallback rewrote `body` itself, so the client's own length is stale
+  // whatever this attempt changed.
+  // `body` is the client's own again after restoreOwnModel, whose length the
+  // header already states; any other change is caught by the first test.
+  if (sendBody !== body || ctx.fallbackFrom) headers['content-length'] = String(sendBody.length);
 
   // Streaming request log, opened lazily on the first terminal outcome (a
   // pure-429-then-retry attempt writes no file, matching prior behavior). The
@@ -5409,7 +6045,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // so every request queued there would go out together on a credential
     // the operator has just removed. It is selected again, as above.
     if (account.index < 0) {
-      if (ctx.pinnedIndex != null) return respondPinGone(res, ctx);
+      if (ctx.pinnedIndex != null && !isSubscriptionList(ctx)) return respondPinGone(res, ctx);
       ctx.tried.add(account);
       return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
     }
@@ -5433,6 +6069,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // put in error meanwhile (an account refusal), pins excepted as above.
     if (accountManager.capBars(account, ctx.model, ctx.advisorModel, { pinned: ctx.pinnedIndex != null, recheckFamily: creditsRecheck })
         || (ctx.pinnedIndex == null && account.status === 'error')
+        // A list of subscriptions moves on from an account another request found
+        // spent while this one waited, as it would have at selection.
+        || (isSubscriptionList(ctx) && ['throttled', 'upstream-rejected'].includes(
+          /** @type {string} */ (accountManager.unavailableReason(account, ctx.model, ctx.advisorModel, { named: true }))))
         || (creditsRecheck && !canRecheckFamily(accountManager, account, ctx))) {
       accountManager.release(account.index, { successful: false });
       ctx.tried.add(account);
@@ -5450,7 +6090,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // The cache figures the activity line shows belong to the attempt that
     // answered, so an earlier attempt's (a stream that died after
     // message_start, then a hop) do not stand in for a later one's (#642).
+    // The upstream request id likewise.
     ctx.cacheUsage = null;
+    ctx.upstreamRequestId = null;
     // The same for the error type: the line names the answer it ends with.
     ctx.errorType = null;
     let upstreamRes;
@@ -5464,6 +6106,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     ctx.output?.dispatched();
     const fetchStart = performance.now();
     if (ctx.timing) ctx.timing.attempts++;
+    let redemptionEpoch = account.redemptionEpoch;
     try {
       upstreamRes = await upstreamFetch(upstreamUrl, {
         method,
@@ -5471,18 +6114,25 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         // Cancels the admission wait and the request itself when the client
         // goes away (see the listener's AbortController).
         signal: ctx.signal,
+        // A reset redeemed while this waited for a socket came before the send.
+        onAdmitted: () => { redemptionEpoch = account.redemptionEpoch; },
         // This account's own egress proxy, when the operator pinned one
         // (accounts[].routing): every attempt for the account — this one, and
         // any failover that lands back on it — leaves through that proxy, and
         // sx's per-attempt policy does not apply to it. Null for every other
         // account, where the fleet path is unchanged.
-        routing: account.routing || null,
+        routing: localEndpoint ? null : (account.routing || null),
+        // The local instance is on loopback: straight there, never through a
+        // proxy that would carry its key off the machine.
+        direct: !!localEndpoint,
         // How long the head may stay silent before the socket is called dead,
         // when the operator has set no override. It is the account's provider
         // that knows: Codex reasons with the head held open, so its first byte
         // arrives minutes in and a two-minute deadline would cut a healthy
-        // request — and the client would only re-send and reason again.
-        defaultHeadersTimeoutMs: defaultHeadersTimeoutFor(account),
+        // request — and the client would only re-send and reason again. A
+        // local model may be loaded from disk inside the request, which takes
+        // longer still.
+        defaultHeadersTimeoutMs: localEndpoint ? LOCAL_AI_HEADERS_TIMEOUT_MS : defaultHeadersTimeoutFor(account),
         body: ['GET', 'HEAD'].includes(method) ? undefined : sendBody,
         redirect: 'manual',
         // Wins over both the env var and defaultHeadersTimeoutMs above; null defers
@@ -5597,7 +6247,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
 
     // This refusal is about the request, even if it carries incidental quota
     // headers. Do not store those headers as an account-wide quota verdict.
-    if (!nonRetryable429) accountManager.updateQuota(account.index, rateLimitHeaders, ctx.model, upstreamRes.status);
+    // Quota headers from before a redeemed reset are left out; the response
+    // still counts as a request.
+    const quotaHeaders = account.redemptionEpoch === redemptionEpoch ? rateLimitHeaders : {};
+    if (!nonRetryable429) accountManager.updateQuota(account.index, quotaHeaders, ctx.model, upstreamRes.status, { movedFrom: ctx.fallbackFrom });
 
     // Any response at all came back through the account's routing proxy.
     accountManager.clearRoutingFailed(account.index);
@@ -5609,8 +6262,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
 
     // Any non-429 response is live proof a rate-limit hold no longer binds —
     // this is what lets a revalidation probe (a throttled account selected by
-    // _selectProbe) clear its own hold and return the fleet to service.
-    if (upstreamRes.status !== 429) accountManager.clearRateLimited(account.index);
+    // _selectProbe) clear its own hold and return the fleet to service. Not one
+    // to a request sent before a redeemed reset: the hold can be newer.
+    if (upstreamRes.status !== 429 && account.redemptionEpoch === redemptionEpoch) accountManager.clearRateLimited(account.index);
 
     // A no-retry refusal is relayed below, with retry-after marked as not
     // applied in the evidence line.
@@ -5713,8 +6367,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
             if (reset - nowS > hold + 60) outlasts.push(`${label} window resets in ${formatWait(Math.ceil(reset - nowS))}`);
           }
           const later = outlasts.length ? ` (${outlasts.join(', ')})` : '';
-          console.log(`[TeamClaude] Quota rejection (429) on "${account.name}"${spent} — throttling ${hold}s${later} and switching account`);
-          accountManager.markRateLimited(account.index, hold);
+          // A refusal from before a redeemed reset is about the usage it cleared.
+          const holds = account.redemptionEpoch === redemptionEpoch;
+          console.log(`[TeamClaude] Quota rejection (429) on "${account.name}"${spent} — ${holds ? `throttling ${hold}s${later} and ` : ''}switching account`);
+          if (holds) accountManager.markRateLimited(account.index, hold);
         }
         ctx.tried.add(account);
         if (clientGone(res)) { ctx.abandoned = true; return; }
@@ -5722,6 +6378,20 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       }
 
       retryAfter = Math.min(Math.max(retryAfter, 1), 300);
+
+      // `ownOnLastResort`: a last-resort account that rate-limits the family it
+      // was kept on sits that family out for the hold (a backend that limits
+      // each model apart, as Amazon Bedrock does), and the request is selected
+      // for again: with the family unavailable there, the rule moves it to the
+      // fallback model, which the same account may serve. Not a pause and not a
+      // hop: the account is fine for its other models, and nothing is left to
+      // hop to once the reserve is what serves.
+      if (account.afterResets && ctx.pinnedIndex == null && !ctx.fallbackFrom && !creditsRecheck && retryCount < maxRetries
+          && ctx.modelFallback?.rules.get(modelFamily(ctx.model))?.ownOnLastResort) {
+        accountManager.throttleFamily(account.index, ctx.model, retryAfter);
+        if (clientGone(res)) { ctx.abandoned = true; return; }
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      }
 
       // sx.org failover: 429s are IP-based, so retry via the proxy's egress IP.
       // 'always' is already on sx; '429' switches direct→sx now and skips the
@@ -5799,7 +6469,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         // must leave the fleet cursor where it is (#286).
         const alt = accountManager.pickAlternate(
           indicesOf([...ctx.tried, ...(ctx.rolledOff || []), account]),
-          ctx.model, ctx.advisorModel, ctx.provider,
+          ctx.model, ctx.advisorModel, ctx.provider, { reserve: !!ctx.reserveOpen },
         );
         if (alt && !accountManager.isPaused(alt.index)) {
           ctx.rateLimitHopped = true;
@@ -5968,7 +6638,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       // Same exclusion as the 429 hop, and the same cursor-preserving pick.
       const alt = accountManager.pickAlternate(
         indicesOf([...ctx.tried, ...(ctx.rolledOff || []), account]),
-        ctx.model, ctx.advisorModel, ctx.provider,
+        ctx.model, ctx.advisorModel, ctx.provider, { reserve: !!ctx.reserveOpen },
       );
       if (alt && !accountManager.isPaused(alt.index)) {
         await upstreamRes.body?.cancel();
@@ -6113,18 +6783,51 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // news — the forced refresh is suppressed for a short floor after a
     // successful one (the refresh-storm guard), so the retry may have gone out
     // on the same token — and a later request gets to try the refresh again.
+    //
+    // Except a scope 401 ("OAuth token lacks a scope this endpoint accepts",
+    // `error.reason: oauth_scope_insufficient`). It says the token cannot reach
+    // this endpoint, not that the token is dead: an inference-only long-lived
+    // token draws one on a client call such as /v1/privacy-consents/checkup,
+    // and the same call on every other such account draws the same answer.
+    // Taking each account out of rotation for it emptied the whole pool on one
+    // background request, every six hours (#795). So the account stays in
+    // rotation and the request does not walk the fleet. An unpinned GET goes
+    // out once more on the client's own credential, as a scope 403 does (see
+    // the 403 branch above); anything else gets the 401 as upstream sent it,
+    // since no other account would answer it differently.
+    //
+    // The body is read, bounded, for that check and so the log can say why
+    // upstream refused: without it a token benched here leaves nothing to tell
+    // a dead token from a refusal about something else.
     if (upstreamRes.status === 401 && !res.headersSent) {
-      await upstreamBody?.cancel();
-      if (account.type !== 'oauth' || !account.refreshToken) {
-        accountManager.markCredentialRejected(account.index, account.type !== 'oauth'
-          ? 'upstream rejected its API key (401)'
-          : 'upstream rejected its token (401) and it has no refresh token');
+      const responseBody = await readErrorBody(upstreamBody);
+      upstreamBody = null;
+      const upstreamMessage = responseBody != null ? upstreamErrorMessage(responseBody) : null;
+      const said = upstreamMessage ? ` (upstream: ${upstreamMessage})` : '';
+      if (account.type === 'oauth' && responseBody != null && isOAuthScope401(responseBody)) {
+        console.error(`[TeamClaude] 401 on "${safeLine(account.name, 64)}" for ${safeLine(String(req.url || '').split('?')[0], 120)}: its token lacks a scope this endpoint accepts; the account stays in rotation${said}`);
+        if (!creditsRecheck && req.method === 'GET' && ctx.pinnedIndex == null
+            && providerOf(account) === DEFAULT_PROVIDER
+            && /^Bearer \S/i.test(String(req.headers.authorization || ''))) {
+          ctx.account = '(client credential)';
+          await relayOnClientCredential(req, res, upstream, sx, route, ctx);
+          return;
+        }
+        // Relayed below like any other answer, from the bytes already read.
+        const bytes = responseBody;
+        upstreamBody = new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } });
+      } else {
+        if (account.type !== 'oauth' || !account.refreshToken) {
+          accountManager.markCredentialRejected(account.index, account.type !== 'oauth'
+            ? 'upstream rejected its API key (401)'
+            : 'upstream rejected its token (401) and it has no refresh token');
+        }
+        recordRefusal(ctx, account, 401);
+        ctx.tried.add(account);
+        console.error(`[TeamClaude] 401 on "${safeLine(account.name, 64)}"; ${creditsRecheck ? 'returning the pool retry-after' : 'failing over to another account'}${said}`);
+        if (clientGone(res)) { ctx.abandoned = true; return; }
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
       }
-      recordRefusal(ctx, account, 401);
-      ctx.tried.add(account);
-      console.error(`[TeamClaude] 401 on "${safeLine(account.name, 64)}"; ${creditsRecheck ? 'returning the pool retry-after' : 'failing over to another account'}`);
-      if (clientGone(res)) { ctx.abandoned = true; return; }
-      return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
 
     // The ChatGPT backend answers a Codex Responses stream with no Content-Type
@@ -6148,24 +6851,45 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // way is the provider talking, not the account — keyed on the first
     // decisive event instead of the status. The sibling is picked first so a
     // request with nowhere to hop to is never held for nothing. Never for a
-    // pinned request, as for the 429 hop above.
-    if (!creditsRecheck && ctx.pinnedIndex == null && isStreaming && upstreamRes.status < 400 && upstreamBody && !res.headersSent
-        && !ctx.streamFailureHopped && retryCount < maxRetries) {
-      const alt = accountManager.pickAlternate(
-        indicesOf([...ctx.tried, ...(ctx.rolledOff || []), account]),
-        ctx.model, ctx.advisorModel, ctx.provider,
-      );
-      if (alt && !accountManager.isPaused(alt.index)) {
+    // pinned request, as for the 429 hop above. `streamFailover` widens the
+    // budget for a pool that wants it (see DEFAULT_STREAM_FAILOVER): more hops
+    // per pass, and a pause and another pass once the hops are spent.
+    if (!creditsRecheck && ctx.pinnedIndex == null && isStreaming && upstreamRes.status < 400 && upstreamBody && !res.headersSent) {
+      const policy = ctx.streamFailover;
+      const hops = ctx.streamFailureHops || 0;
+      const retries = ctx.streamFailureRetries || 0;
+      let alt = hops < policy.hops && retryCount < maxRetries
+        ? accountManager.pickAlternate(
+          indicesOf([...ctx.tried, ...(ctx.rolledOff || []), account]),
+          ctx.model, ctx.advisorModel, ctx.provider, { reserve: !!ctx.reserveOpen },
+        )
+        : null;
+      if (alt && accountManager.isPaused(alt.index)) alt = null;
+      const mayRetry = retries < policy.retries;
+      if (alt || mayRetry) {
         const peeked = await peekStreamFailure(upstreamBody);
         upstreamBody = peeked.body;
-        if (peeked.failureCode && !accountManager.isPaused(alt.index)) {
+        if (peeked.failureCode && alt && !accountManager.isPaused(alt.index)) {
           await peeked.cancel();
-          ctx.streamFailureHopped = true;
+          ctx.streamFailureHops = hops + 1;
           ctx.hopTo = alt;
           ctx.tried.add(account);
           console.log(`[TeamClaude] Stream failed inside a ${upstreamRes.status} on "${account.name}" (${peeked.failureCode}) — failing over once to "${alt.name}"`);
           if (clientGone(res)) { ctx.abandoned = true; return; }
           return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+        }
+        if (peeked.failureCode && mayRetry) {
+          await peeked.cancel();
+          ctx.streamFailureRetries = retries + 1;
+          ctx.streamFailureHops = 0;
+          console.log(`[TeamClaude] Stream failed inside a ${upstreamRes.status} on "${account.name}" (${peeked.failureCode}) with its hops spent — retrying in ${policy.retryDelayMs / 1000}s (retry ${retries + 1} of ${policy.retries})`);
+          await waitForRetry(policy.retryDelayMs, ctx.signal);
+          if (clientGone(res)) { ctx.abandoned = true; return; }
+          // The accounts this pass spent are what the wait was for. Like a
+          // hold, the retry is a new attempt and not one more failover, so it
+          // starts with the hop budget whole; `retries` bounds the loop.
+          forgetRecoverableFailures(ctx);
+          return forwardRequest(req, res, body, accountManager, upstream, 0, hooks, reqId, ctx, logDir, sx, route);
         }
         // The hold was real time, and the client may have left during it.
         if (clientGone(res)) { await peeked.cancel(); ctx.abandoned = true; return; }
@@ -6178,6 +6902,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     getLog()?.write(`\n\n=== RESPONSE ${upstreamRes.status} ===\n${formatHeaders(upstreamRes.headers)}`);
 
     ctx.status = upstreamRes.status;
+    // The upstream's id for the response the client is about to receive, for
+    // the usage row (proxy.usageHistorySessions). Set where the response is
+    // relayed and cleared at each attempt, so an attempt that was retried or
+    // hopped past does not leave its id behind.
+    ctx.upstreamRequestId = upstreamRes.headers.get('request-id');
     // A request-specific refusal is an answer, not a starving session.
     const deliveredStatus = nonRetryable429 || answeredStatus(upstreamRes.status);
 
@@ -6206,6 +6935,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       const pool = accountManager.poolQuotaReadings(account, ctx.model, ctx.advisorModel, ctx.provider);
       if (pool) poolQuotaHeaders(responseHeaders, pool);
     }
+
+    // The response's `model` is the fallback's; this says what was asked for.
+    if (ctx.fallbackFrom) responseHeaders['x-teamclaude-model-fallback'] = modelFallbackHeader(ctx.fallbackFrom, ctx.model);
 
     res.writeHead(upstreamRes.status, responseHeaders);
 
@@ -6737,6 +7469,20 @@ export function createSseLineScanner(onLine, maxChars = SSE_MAX_LINE_CHARS) {
 // is mostly text deltas, and the settled figures arrive on one event near the end
 // with no header or marker to find it by.
 //
+/**
+ * The value of an SSE `data:` line, or null for any other line. The space after
+ * the colon is optional in the SSE format and only one is stripped: Anthropic
+ * writes `data: {…}`, but an Anthropic-compatible backend may write `data:{…}`
+ * (Kimi does), and its usage and in-band failures must read the same.
+ * Exported for tests.
+ * @param {string} line
+ * @returns {string|null}
+ */
+export function sseDataPayload(line) {
+  if (!line.startsWith('data:')) return null;
+  return line.charCodeAt(5) === 32 ? line.slice(6) : line.slice(5);
+}
+
 // Reads one `data:` line. Both dialects carry exactly one per event, so a line
 // is an event for this purpose, and the scanner above never has to hold more.
 /**
@@ -6751,10 +7497,11 @@ export function createSseLineScanner(onLine, maxChars = SSE_MAX_LINE_CHARS) {
  * @param {OutputTracker|null} [output] the throughput meter's tracker, when it is on
  */
 function parseSSEDataLine(line, account, accountManager, onUsage = null, merged = null, responsesTurn = null, onMessage = null, outcome = null, output = null) {
-  if (!line.startsWith('data: ')) return;
+  const payload = sseDataPayload(line);
+  if (payload == null) return;
 
   try {
-    const data = JSON.parse(line.slice(6));
+    const data = JSON.parse(payload);
     // Either dialect's own failure report, kept apart from the hop decision
     // (peekStreamFailure): any failure counts here, not only the codes worth a
     // hop, and wherever in the stream it arrives.
@@ -6858,6 +7605,13 @@ export function rewriteRequestBody(body, account, url, contentType) {
     // Align the body's account_uuid (in metadata.user_id) with the account whose
     // token we're injecting (same-length patch; no-op if absent).
     if (account.accountUuid) sendBody = patchAccountUuid(sendBody, account.accountUuid);
+    // A tool the upstream does not support (Bedrock and Claude Code's advisor,
+    // `advisor_20260301`) fails every request it is declared on. Opt-in:
+    // `stripRequestFields: ["tools.advisor"]` drops it with its tool_choice and
+    // its own history blocks. Before the content and cache_control passes, as
+    // it can move a breakpoint onto a tool or block that stays.
+    const toolPrefixes = toolPrefixesToStrip(account.stripRequestFields);
+    if (toolPrefixes.size) sendBody = sanitizeTools(sendBody, url, contentType, toolPrefixes);
     // Block types a strict upstream rejects (`tool_addition` once a tool appears
     // mid-conversation) stay in the history, so one of them fails every later
     // turn too. Opt-in: `stripRequestFields: ["content.tool_addition"]`. Runs
@@ -7005,7 +7759,7 @@ export function refusesThreadContinue(body, account, url, configuredUpstream = n
   // (the global `upstream`), and a fleet sent to a third party has the same
   // problem as one account sent there (#379). The top-level `messageThreads`
   // is the fleet-wide counterpart of the per-account flag for that case.
-  if (!account.upstream && fleetKeepsThreads) return false;
+  if (!account.upstream && !account.localAI && fleetKeepsThreads) return false;
   if (!Buffer.isBuffer(body) || body.length === 0) return false;
   // Only a completion continues a thread. count_tokens carries a body of the
   // same shape, and a refusal there is unrecoverable — there is no conversation
@@ -7078,6 +7832,18 @@ export function collectRateLimitHeaders(headers) {
 
 
 /**
+ * The usage window a reset belongs to, in the vocabulary of Anthropic's
+ * `anthropic-ratelimit-unified-representative-claim` header.
+ *
+ * @typedef {'five_hour' | 'seven_day'} UsageWindow
+ */
+
+// The usage window each backend plan window (model.js, backendWindowsOver) is
+// stated as. The month is left out: no representative claim names one.
+/** @type {Record<string, UsageWindow>} */
+const BACKEND_USAGE_WINDOW = { backendFiveHour: 'five_hour', backendWeekly: 'seven_day' };
+
+/**
  * The resets that are actually holding `account` back, each read off the window
  * that imposes it.
  *
@@ -7092,21 +7858,45 @@ export function collectRateLimitHeaders(headers) {
  * as the header spelled it. `new Date` takes either, and the caller drops
  * anything that will not parse or has already passed.
  *
+ * Each reset also says which usage window it is (`window`): `five_hour` for the
+ * session window, `seven_day` for every weekly bucket, null for everything else
+ * (a 429 pause, an entitlement, routing, credential or billing hold, a family
+ * refusal, the tokens/requests clock). The all-exhausted refusal states a usage
+ * limit only when the block it waits on is one of the windows.
+ *
  * @param {import('./account-manager.js').AccountManager} accountManager
  * @param {Record<string, any>} account
  * @param {string|null|undefined} model
  * @param {string|null|undefined} advisorModel
- * @returns {any[]}
+ * @returns {{ at: any, window: UsageWindow | null }[]}
  */
 function blockingResets(accountManager, account, model, advisorModel) {
   const q = account.quota || {};
-  /** @type {any[]} */
+  /** @type {{ at: any, window: UsageWindow | null }[]} */
   const resets = [account.rateLimitedUntil, account.entitlementDeniedUntil, account.routingFailedUntil,
     account.credentialRejectedUntil, account.billingRejectedUntil,
-    accountManager.familyRefusal(account, model ?? null)?.until, accountManager.familyRefusal(account, advisorModel ?? null)?.until];
+    accountManager.familyRefusal(account, model ?? null)?.until, accountManager.familyRefusal(account, advisorModel ?? null)?.until]
+    .map(at => ({ at, window: null }));
+  /** @param {any} at @param {UsageWindow|null} window */
+  const add = (at, window) => { resets.push({ at, window }); };
+  /** @param {string} key */
+  const resetOf = key => accountManager.holdEnd(account, key);
 
-  if (q.unified5h != null && q.unified5h >= accountManager.thresholdFor('unified5h')) {
-    resets.push(q.unified5hReset);
+  // A stored refusal holds the account until it ends or goes stale, and counts
+  // as a usage-window block only where it ends first. A refused window with no
+  // reset stated can end before the refusal goes stale, so that time is stated
+  // only where it is certain. Otherwise a window that resets while the refusal
+  // may still hold is not stated as the wait.
+  const refusal = accountManager._refusalEnd(account);
+  const known = refusal && (!refusal.inferred || refusal.certain);
+  const openUntil = q.unifiedStatus === 'rejected' && !known ? refusal?.at ?? Date.now() + accountManager.statusStaleMs : 0;
+  if (known) add(refusal.at, refusal.inferred ? null : refusal.key === 'unified5h' ? 'five_hour' : 'seven_day');
+
+  // Each threshold is the one that applies to this account (its own
+  // `switchThreshold` where it sets one), as the gate reads it: an account held
+  // at a threshold below the fleet's is held to that window's reset too.
+  if (q.unified5h != null && q.unified5h >= accountManager.thresholdFor('unified5h', account)) {
+    add(resetOf('unified5h'), 'five_hour');
   }
 
   // The weekly gate, asked of `_governingWeekly` so the question is
@@ -7119,15 +7909,23 @@ function blockingResets(accountManager, account, model, advisorModel) {
   // reason: naming the family reset beside a block the shared weekly produced
   // tells the operator a week-long wait clears tomorrow.
   const bucket = accountManager._weeklyBucketFor(model);
-  const weeklyThreshold = accountManager.thresholdFor(bucket);
+  const weeklyThreshold = accountManager.thresholdFor(bucket, account);
   const weekly = accountManager._governingWeekly(account, model);
+  const scoped = bucket === 'unified7d' ? accountManager._scopedWeekly(account, model) : null;
+  const scopedSpent = scoped?.utilization != null && scoped.utilization >= weeklyThreshold;
   if (weekly != null && weekly >= weeklyThreshold) {
-    if (q[bucket] != null && q[bucket] >= weeklyThreshold) resets.push(q[`${bucket}Reset`]);
+    if (q[bucket] != null && q[bucket] >= weeklyThreshold) add(resetOf(bucket), 'seven_day');
     if (bucket !== 'unified7d' && q.unified7d != null && q.unified7d >= weeklyThreshold) {
-      resets.push(q.unified7dReset);
+      add(resetOf('unified7d'), 'seven_day');
     }
-    const scoped = bucket === 'unified7d' ? accountManager._scopedWeekly(account, model) : null;
-    if (scoped?.utilization != null && scoped.utilization >= weeklyThreshold) resets.push(scoped.resetAt);
+    if (scopedSpent) add(scoped.resetAt, 'seven_day');
+  }
+
+  // A third-party backend's own plan windows hold it the same way. Its 5-hour
+  // and weekly windows are the usage windows the refusal can name; a monthly
+  // one has no claim of its own, so it names none.
+  for (const w of backendWindowsOver(q, key => accountManager.thresholdFor(key, account))) {
+    add(w.resetAt, BACKEND_USAGE_WINDOW[w.bucket] ?? null);
   }
 
   // `resetsAt` is the tokens/requests clock (it is set from those headers), so
@@ -7138,17 +7936,51 @@ function blockingResets(accountManager, account, model, advisorModel) {
     ? 1 - q.tokensRemaining / q.tokensLimit : null;
   const requests = q.requestsLimit != null && q.requestsRemaining != null
     ? 1 - q.requestsRemaining / q.requestsLimit : null;
-  if ((tokens != null && tokens >= accountManager.thresholdFor('tokens'))
-      || (requests != null && requests >= accountManager.thresholdFor('requests'))) {
-    resets.push(q.resetsAt);
+  if ((tokens != null && tokens >= accountManager.thresholdFor('tokens', account))
+      || (requests != null && requests >= accountManager.thresholdFor('requests', account))) {
+    add(q.resetsAt, null);
   }
 
-  return resets;
+  // A usage cap (`accounts[].maxUsage`) holds the account out as a threshold
+  // does, and can bind below every threshold: each window at its cap names its
+  // reset, since the account frees only when the last of them rolls. A cap of
+  // 0 never lifts, so it names none. The block is still that window's, so it
+  // carries the window.
+  /** @param {string} key @param {unknown} used */
+  const capped = (key, used) => {
+    const cap = accountManager.capFor(key, account);
+    return cap != null && cap > 0 && typeof used === 'number' && used >= cap;
+  };
+  if (capped('unified5h', q.unified5h)) add(resetOf('unified5h'), 'five_hour');
+  if (capped('unified7d', q.unified7d)) add(resetOf('unified7d'), 'seven_day');
+  if (bucket !== 'unified7d' && capped(bucket, q[bucket])) add(resetOf(bucket), 'seven_day');
+  if (!scopedSpent && capped('unified7d', scoped?.utilization)) add(scoped?.resetAt, 'seven_day');
+  const liftingCap = (/** @type {string} */ key) => {
+    const cap = accountManager.capFor(key, account);
+    return cap != null && cap > 0 ? cap : null;
+  };
+  for (const w of backendWindowsOver(q, liftingCap)) add(w.resetAt, BACKEND_USAGE_WINDOW[w.bucket] ?? null);
+
+  return resets.filter(({ at, window }) => !window || new Date(at).getTime() >= openUntil);
 }
 
 // What a block with no clock is worth: the interval the synthetic 429 always
 // fell back to, short enough that a transient fault is retried promptly.
 const UNTIMED_RETRY_AFTER_SECONDS = 60;
+
+// How much later than a usage window's reset another block on the same account
+// may lift and still leave the window as the reason the account is held.
+//
+// A quota rejection arms a 429 hold on the account as well as recording the
+// spent window, and when the window resets within the hour the hold is
+// upstream's own `retry-after` for that reset: counted from when the response
+// arrived, in whole seconds, against a reset stated in whole epoch seconds. So
+// the hold can lift a second or two AFTER the window it was armed for.
+// Read strictly, that pause would be the latest block, the refusal would name
+// no window, and a host waiting on the usage limit would never be told when it
+// ends. Two minutes covers the rounding and the latency with room to spare,
+// and is far short of any block that holds the account for a reason of its own.
+const WINDOW_RESET_SLACK_MS = 120_000;
 
 /**
  * How long before this request is worth sending again: the seconds that become
@@ -7213,24 +8045,38 @@ export function computeRetryAfter(accountManager, candidates, model = null) {
  * the untimed fallback (or there was no candidate to ask). Both come from one
  * loop, so the seconds and the clock always name the same account.
  *
+ * `window` is the usage window that block is, when it is one: the window of
+ * the account's latest-lifting window block, provided nothing else on that
+ * account outlasts it by more than WINDOW_RESET_SLACK_MS. Otherwise null — a
+ * pool held by a 429 pause, an entitlement denial or any other hold is not at
+ * a usage limit, even when a window is spent behind it.
+ *
  * @param {import('./account-manager.js').AccountManager} accountManager
  * @param {Record<string, any>[]} candidates
  * @param {string|null|undefined} [model]
  * @param {string|null|undefined} [advisorModel]
- * @returns {{ seconds: number, resetAt: number | null }}
+ * @returns {{ seconds: number, resetAt: number | null, window: UsageWindow | null }}
  */
 export function retryWait(accountManager, candidates, model = null, advisorModel = null) {
   const now = Date.now();
   let soonest = Infinity;
   let soonestResetAt = null;
+  /** @type {UsageWindow | null} */
+  let soonestWindow = null;
   for (const acct of candidates) {
     if (acct.disabled || acct.cordoned || acct.status === 'error') continue;
     let blockedFor = 0;
+    // The latest-lifting block that is a usage window, and which window.
+    let windowFor = 0;
+    /** @type {UsageWindow | null} */
+    let window = null;
     for (const reset of blockingResets(accountManager, acct, model, advisorModel)) {
-      const ms = new Date(reset).getTime() - now;
-      // Skips what will not parse (NaN fails both comparisons) and what has
+      const ms = new Date(reset.at).getTime() - now;
+      // Skips what will not parse (NaN fails the comparison) and what has
       // already lapsed: a hold that expired is not a hold.
-      if (ms > 0 && ms > blockedFor) blockedFor = ms;
+      if (!(ms > 0)) continue;
+      if (ms > blockedFor) blockedFor = ms;
+      if (reset.window && ms > windowFor) { windowFor = ms; window = reset.window; }
     }
     // No live clock means blocked by something untimed, which is worth a retry
     // at the default interval rather than being silent in the minimum.
@@ -7239,8 +8085,9 @@ export function retryWait(accountManager, candidates, model = null, advisorModel
     if (blockedFor < soonest) {
       soonest = blockedFor;
       soonestResetAt = timed ? now + blockedFor : null;
+      soonestWindow = timed && window && blockedFor - windowFor <= WINDOW_RESET_SLACK_MS ? window : null;
     }
   }
-  if (soonest === Infinity) return { seconds: UNTIMED_RETRY_AFTER_SECONDS, resetAt: null };
-  return { seconds: Math.max(1, Math.ceil(soonest / 1000)), resetAt: soonestResetAt };
+  if (soonest === Infinity) return { seconds: UNTIMED_RETRY_AFTER_SECONDS, resetAt: null, window: null };
+  return { seconds: Math.max(1, Math.ceil(soonest / 1000)), resetAt: soonestResetAt, window: soonestWindow };
 }

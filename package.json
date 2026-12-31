@@ -9,7 +9,8 @@
     "teamrouter": "src/index.js"
   },
   "files": [
-    "src/"
+    "src/",
+    "claude-code/"
   ],
   "scripts": {
     "start": "node src/index.js",
@@ -47,6 +48,7 @@
   },
   "devDependencies": {
     "@types/node": "20.19.43",
+    "acorn": "^8.16.0",
     "eslint": "^9.0.0",
     "typescript": "5.9.2"
   },

@@ -13,11 +13,17 @@ it. Its agent prompt says if it can delegate.
   `opus-high` resolves to nothing. Do not dispatch a model directly: it inherits this session's effort. Do not pass
   the Agent tool's `model` parameter with an agent type: it replaces the agent's model and keeps its effort, with no
   warning.
-- Child session: pass the Model of the row and the effort in the agent's name. With Orca:
-  `orca worktree create --agent claude --model <Model> --effort <effort> …`, for example
-  `--model gpt-6.2-sol --effort xhigh`. Use `--agent claude` for each model: the fleet serves the GPT models
-  through Claude Code. Without both flags, the session starts on the default model. Never use the `codex` or
-  `gemini` CLI. Put the blocks of "Child session briefs" in its brief.
+- Child session: start it with Orca, on the Model of the row. The model decides the CLI:
+  - Claude: `orca worktree create --agent claude --model <Model> --effort <effort> …`, with the effort in the agent's
+    name.
+  - GPT: `orca worktree create --agent codex --model <Model> --effort <effort> …`. It runs in the Codex CLI. Never start
+    a GPT child session with `--agent claude`.
+
+  Without both flags, the session starts on the default model of its CLI. Do not run the `codex` or `gemini` CLI from
+  the shell. Put the blocks of "Child session briefs" in its brief.
+- Effort of a `gpt-6.2-sol` child session: `high`. Use `xhigh` only when the brief asks for new code. The effort in the
+  agent's name applies to the subagent.
+- Astra stays a subagent, because it works beside a partner in one message.
 - An agent that is not in the table is never your own pick. Use it only when the user or a local override names it.
 
 ## Who does what
@@ -47,7 +53,9 @@ it. Its agent prompt says if it can delegate.
   once. No second reviewer on a delta.
 - Never dispatch Astra alone. Dispatch it in the same message as its partner, and merge their findings.
 - Do not name a report file in a Sol brief, for a subagent or a child session: Sol does not write it. Save Sol's final
-  message yourself.
+  message yourself. A Codex child session sends its report as a message.
+- A Codex child session cannot start the agents of the table. When the review rules ask it for a review, its coordinator
+  starts the reviewers.
 - Fable does not code and does not review code. An agent that wrote the code does not review it.
 - Batch reviews: eight tasks, simple ones included, are a few review rounds, not eight reviews.
 - The review rules of the user or the repository decide when a review happens and what is risky. This table decides
@@ -56,11 +64,11 @@ it. Its agent prompt says if it can delegate.
 ## Child session briefs
 
 A child session does not get an agent prompt. Copy into its brief each block below whose `models` matches the
-model of the session.
+model of the session. Replace `<coordinator address>` with your own address, with the brackets, from `session-mail list`.
 
 <!-- child-briefs:start (written by generate.mjs) -->
 <child-brief models="gpt-*">
-Load `SendMessage` with `ToolSearch` (`select:SendMessage`). You can message the coordinator at any point. If the code shows that the brief is wrong, stop, report it to the coordinator and end your turn. If the brief says what to do with a wrong item, such as skip it and report it, do that and continue with the other items. Do not invent an interface or a workaround. Do not widen the scope. List in your report each item that you left out. A rule in the brief about files, SSH, secrets or commands applies to your own tool calls. When a rule seems to block one step, send one question with your recommendation and continue with the work that it does not block.
+You run in the Codex CLI. Message the coordinator with `session-mail send '<coordinator address>' < <file>`: when the work is done, when you are blocked, and for each question. An answer reaches you only when your turn ends. If the code shows that the brief is wrong, stop, report it to the coordinator and end your turn. If the brief says what to do with a wrong item, such as skip it and report it, do that and continue with the other items. Do not invent an interface or a workaround. Do not widen the scope. List in your report each item that you left out. A rule in the brief about files, SSH, secrets or commands applies to your own tool calls. When a rule seems to block one step, send one question with your recommendation and continue with the work that it does not block.
 </child-brief>
 
 <child-brief models="gpt-6.2-sol">

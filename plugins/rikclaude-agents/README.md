@@ -6,6 +6,7 @@ whatever effort the parent session happens to run at. Only an agent definition c
 
 The agents name models a [TeamClaude](../../README.md) fleet serves. GPT agents use a
 [Codex sidecar](../../docs/openai.md). A plain Claude Code install cannot serve those GPT model IDs.
+A GPT child session does not use the sidecar: the policy starts it in the Codex CLI.
 
 Full write-up, install and team pre-seeding: [docs/agents.md](../../docs/agents.md).
 
